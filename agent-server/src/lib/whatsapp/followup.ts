@@ -83,7 +83,7 @@ async function draftFollowup(tenantId: string, leadId: string, which: 1 | 2 | 3)
     "",
     brief,
     `LANGUAGE: ${LANG_INSTRUCTION[followupLang]}`,
-    "Rules: 1-2 short lines, no 'Dear', no signature, no emoji spam (at most one). You can ONLY send text — never say you will send a file/PDF/brochure. Never invent a price, date or guarantee. Do not apologise. Do NOT repeat or paraphrase anything we already said:",
+    "Rules: 1-2 short lines, no 'Dear', no signature, no emoji spam (at most one). You can ONLY send text — never say you will send a file/PDF/brochure. Never invent a price, date or guarantee, and never state a deadline, regulation date or statistic from general knowledge (only what ABOUT US says). Never claim you sent or will send anything. Do not apologise. Do NOT repeat or paraphrase anything we already said:",
     weSaid.map((w) => `- ${String(w).replace(/\s+/g, " ").slice(0, 200)}`).join("\n"),
     'Reply with ONLY JSON: {"reply":"...your message..."}',
   ].filter(Boolean).join("\n");
@@ -117,7 +117,7 @@ async function followupTenant(tenantId: string, nowMs: number): Promise<number> 
   // Candidates: engaged-or-contacted, not opted out, not under human handoff, nudges remaining.
   const { data: leads } = await supabase
     .from("leads")
-    .select("id, stage, replied_at, contacted_at, auto_followups_done, auto_reply_paused_until, whatsapp, phone, country, opt_out")
+    .select("id, stage, replied_at, contacted_at, auto_followups_done, auto_reply_paused_until, whatsapp, phone, country, opt_out, last_intent")
     .eq("tenant_id", tenantId)
     .in("stage", ["contacted", "delivered", "read", "replied", "in_conversation", "interested"])
     .eq("opt_out", false)
@@ -129,6 +129,7 @@ async function followupTenant(tenantId: string, nowMs: number): Promise<number> 
     if (sent >= FOLLOWUPS_PER_TENANT_PER_TICK) break;
     if (dailyCount >= cap) break;
     if (l.auto_reply_paused_until && Date.parse(l.auto_reply_paused_until) > nowMs) continue; // human has it
+    if (l.last_intent === "declined") continue; // they said no thanks: chasing them is exactly what they did not want
     // Cheap pre-filter from columns already loaded: our last message is never OLDER than the lead's
     // newest of contacted_at / replied_at, so if even that is too recent the follow-up cannot be due
     // yet — and we skip the per-lead message lookup below for almost every lead on almost every tick.

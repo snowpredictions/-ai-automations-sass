@@ -424,10 +424,20 @@ async function handleAutoReplyLocked(job: AutoReplyJob): Promise<void> {
         ...(decision.needs_human
           ? { needs_attention: true, needs_attention_reason: decision.reason || decision.intent }
           : {}),
+        // A polite NO closes the lead: no follow-up will ever be sent (followup.ts only chases active stages), and an old
+        // "needs you" flag about the same conversation is cleared — the owner has nothing left to do here.
+        ...(decision.declined
+          ? {
+              last_intent: "declined",
+              ...(["won", "opted_out"].includes(String((lead as any).stage)) ? {} : { stage: "lost" }),
+              ...(decision.needs_human ? {} : { needs_attention: false, needs_attention_reason: null }),
+            }
+          : {}),
         updated_at: new Date().toISOString(),
       })
       .eq("id", leadId)
       .eq("tenant_id", tenantId);
+    if (decision.declined) void logEvent(tenantId, leadId, "system", "They said no thanks: lead closed, no follow-ups will be sent", { said: String(last.body).slice(0, 200) });
 
     // THE CUSTOMER HAS SAID WHEN THEY WOULD LIKE THE CALL ("subah"), and nothing can book it automatically (no calendar, no
     // booking link — otherwise the slots flow would have caught it). Record it on the lead, move the lead on, and tell the team

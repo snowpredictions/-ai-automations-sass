@@ -189,7 +189,8 @@ test("understanding in any language: the model's reading is parsed, merged with 
 });
 
 test("the prompt tells the model to read stop requests, anger, price, buying and missing details in any language", () => {
-  assert.match(REPLY_SYSTEM, /"stop":"no","commit":false,"asks_missing":\[\]/);
+  assert.match(REPLY_SYSTEM, /"stop":"no","declined":false,"commit":false,"asks_missing":\[\]/);
+  assert.match(REPLY_SYSTEM, /"declined": true if their LAST message is a polite NO/);
   assert.match(REPLY_SYSTEM, /in ANY form — any language, spelling, slang, emoji or hint — they do not want us to message them/);
   assert.match(REPLY_SYSTEM, /action "ignore" and reply ""/);
   assert.match(REPLY_SYSTEM, /judged from its MEANING in any language/);

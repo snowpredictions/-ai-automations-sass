@@ -60,7 +60,8 @@ export type DigestData = {
   hot: { name: string; why: string }[];
   meetingsBookedToday: number;
   upcoming: { name: string; when: string }[];
-  needsYou: { name: string; reason: string }[];
+  /** `ageDays`: how long ago the lead last moved, so an item that has waited a week reads as a week, not as "today". */
+  needsYou: { name: string; reason: string; ageDays?: number }[];
   optOuts: number;
 };
 
@@ -88,7 +89,11 @@ export function renderDigest(d: DigestData, o: { brand: string; dayLabel: string
   if (quiet) return null;
   const lines: string[] = [`📊 Daily summary — ${o.brand} · ${o.dayLabel}`];
 
-  if (d.received || d.aiReplies || d.humanReplies) {
+  if (!d.received && (d.aiReplies || d.humanReplies)) {
+    // Nobody wrote today, so what went out was the assistant's own follow-up, not a reply. Saying "0 received, 1 replied" read as a bug.
+    lines.push("", `💬 No customer wrote today`);
+    lines.push(`   Sent: ${plural(d.aiReplies, "follow-up")} by the assistant${d.humanReplies ? `, ${d.humanReplies} by you` : ""}`);
+  } else if (d.received || d.aiReplies || d.humanReplies) {
     lines.push("", `💬 ${plural(d.received, "message")} received from ${plural(d.customers, "customer")}`);
     lines.push(`   Replied: ${d.aiReplies} by the assistant${d.humanReplies ? `, ${d.humanReplies} by you` : ""}`);
     if (d.liveSpeed.samples >= 3) lines.push(`   Reply speed: typically ${dur(d.liveSpeed.p50_s)}, ${d.liveSpeed.fast_pct}% within 30 s`);
@@ -101,7 +106,7 @@ export function renderDigest(d: DigestData, o: { brand: string; dayLabel: string
     if (d.meetingsBookedToday) lines.push(`   ${plural(d.meetingsBookedToday, "call")} booked today`);
     for (const u of d.upcoming) lines.push(`   • Next 24 h: ${short(u.name, 36)} — ${u.when}`);
   }
-  if (d.needsYou.length) lines.push("", `🙋 Needs you (${d.needsYou.length})`, ...d.needsYou.map((n) => `   • ${short(n.name, 36)} — ${short(n.reason, 70)}`));
+  if (d.needsYou.length) lines.push("", `🙋 Needs you (${d.needsYou.length})`, ...d.needsYou.map((n) => `   • ${short(n.name, 36)} — ${short(n.reason, 70)}${n.ageDays && n.ageDays >= 2 ? ` (waiting ${n.ageDays} days)` : ""}`));
   if (d.optOuts) lines.push("", `🚫 ${plural(d.optOuts, "person")} asked to stop (they will not be messaged again)`);
   if (o.dashboardUrl) lines.push("", `Open: ${o.dashboardUrl}`);
   return lines.join("\n");
@@ -143,8 +148,13 @@ export async function gatherDigest(tenantId: string, nowMs: number, tz: number):
   } catch { /* ignore */ }
 
   try {
-    const { data } = await supabase.from("leads").select("company, name, phone, whatsapp, needs_attention_reason").eq("tenant_id", tenantId).eq("needs_attention", true).eq("opt_out", false).order("updated_at", { ascending: false }).limit(5);
-    d.needsYou = ((data ?? []) as any[]).map((l) => ({ name: nameOf(l), reason: l.needs_attention_reason || "needs a person" }));
+    // Closed leads (said no, went cold, opted out, bad number) are not "needs you" whatever an old flag says.
+    const { data } = await supabase.from("leads").select("company, name, phone, whatsapp, needs_attention_reason, stage, updated_at").eq("tenant_id", tenantId).eq("needs_attention", true).eq("opt_out", false).not("stage", "in", "(lost,opted_out,invalid)").order("updated_at", { ascending: false }).limit(5);
+    d.needsYou = ((data ?? []) as any[]).map((l) => ({
+      name: nameOf(l),
+      reason: l.needs_attention_reason || "needs a person",
+      ageDays: l.updated_at ? Math.max(0, Math.floor((nowMs - Date.parse(l.updated_at)) / DAY)) : 0,
+    }));
   } catch { /* ignore */ }
 
   try {

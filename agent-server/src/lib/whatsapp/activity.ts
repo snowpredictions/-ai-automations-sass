@@ -408,7 +408,7 @@ export function buildOverview(inp: OverviewInput): Overview {
     loops: sq.loops.slice(0, 10).map((l) => ({ ...l, name: nameOf(leads[l.lead_id]) })),
     holding: sq.holding,
     needs_you: Object.values(leads)
-      .filter((l) => l.needs_attention && !l.opt_out)
+      .filter((l) => l.needs_attention && !l.opt_out && !["lost", "opted_out", "invalid"].includes(String((l as any).stage)))
       .slice(0, 10)
       .map((l) => ({ lead_id: l.id, name: nameOf(l), reason: l.needs_attention_reason || "Needs you" })),
   };

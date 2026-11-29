@@ -18,7 +18,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { brandName } from "./brand.js";
 import {
   detectLanguage, detectSignals, conversationStage, mustHandOff, signalsBrief, mergeSignals, missingFromKeys, DETAIL_KEYS, type DetailKey, type Signals,
-  LANG_INSTRUCTION, STAGE_GUIDE, riskyClaim, unverifiedTerms, assertsUnverified, confirmLine, offersCall, stripCallOffer, missingDetails, CONFIRM_LANG, containsPriceAmount, statesPriceUnavailable, PRICE_UNKNOWN_LINE, proposesTime, MEETING_ACK, tooLongForChat, MAX_CHAT_CHARS, stripTimeProposals, claimsExperience, MEETING_FALLBACK, SMALLTALK_DEFLECT, type Lang, type Msg,
+  LANG_INSTRUCTION, STAGE_GUIDE, riskyClaim, unverifiedTerms, assertsUnverified, confirmLine, offersCall, stripCallOffer, missingDetails, CONFIRM_LANG, containsPriceAmount, statesPriceUnavailable, PRICE_UNKNOWN_LINE, proposesTime, MEETING_ACK, tooLongForChat, MAX_CHAT_CHARS, stripTimeProposals, claimsExperience, claimsDelivery, sentencesOf, CLOSE_LINE, NO_FILES_LINE, MEETING_FALLBACK, SMALLTALK_DEFLECT, type Lang, type Msg,
 } from "./conversation.js";
 import { retrieveKnowledge, queryFor, renderKnowledge, type Passage } from "./knowledge.js";
 import { unsupportedAmounts } from "../pricing.js";
@@ -50,6 +50,9 @@ export type Decision = {
   read?: Partial<Signals>;
   /** Does the customer want us to stop messaging them? "yes" = in any form or language; "maybe" = clearly fed up / not interested. */
   stop?: "yes" | "maybe" | "no";
+  /** The customer politely said NO to the offer ("we already have it", "not needed", "if we need it we will come back") without asking us to stop.
+   *  Not an alert for the owner and not a reason to chase: the lead is closed, no follow-up is ever sent, and the reply is a one-line graceful close. */
+  declined?: boolean;
   /** An unmistakable decision to buy / start now, in any language. */
   commit?: boolean;
   /** Which details ABOUT THE BUSINESS the customer asked for (address, phone, hours, licence) — checked against our facts in code. */
@@ -144,7 +147,7 @@ export function parseDecision(raw: unknown): Decision {
   };
   const stop = o.stop === "yes" || o.stop === "maybe" ? o.stop : "no";
   const asks_missing = (Array.isArray(o.asks_missing) ? o.asks_missing : []).filter((k): k is DetailKey => DETAIL_KEYS.includes(k as DetailKey));
-  return { intent, confidence, action, reply, reason, needs_human, call: { stage, when }, read, stop, commit: o.commit === true, asks_missing, automated: o.automated === true, redirect: typeof o.redirect === "string" && o.redirect.trim() ? o.redirect.trim().slice(0, 160) : null };
+  return { intent, confidence, action, reply, reason, needs_human, call: { stage, when }, read, stop, declined: o.declined === true, commit: o.commit === true, asks_missing, automated: o.automated === true, redirect: typeof o.redirect === "string" && o.redirect.trim() ? o.redirect.trim().slice(0, 160) : null };
 }
 
 /** Does the reply carry a clock time ("5 pm", "17:30") or a link that neither the customer's last message nor the business facts
@@ -278,10 +281,11 @@ export async function completeReplyJson(user: string, system: string, call: type
 export const REPLY_SYSTEM = [
   "You are the person answering on a business's WhatsApp, deciding how to handle a lead's latest message. Be genuinely useful, fast and honest — like the best salesperson at a well-run company, never a bot reading a script.",
   "",
-  "Return ONLY JSON: " + '{"intent":"...","confidence":0.0,"action":"...","reply":"...","handoff":false,"reason":"...","call":{"stage":"none","when":null},"read":{"price":false,"details":false,"document":false,"delay_complaint":false,"who_are_you":false,"bot_question":false,"angry":false,"wants_call":false},"stop":"no","commit":false,"asks_missing":[],"automated":false,"redirect":null}',
+  "Return ONLY JSON: " + '{"intent":"...","confidence":0.0,"action":"...","reply":"...","handoff":false,"reason":"...","call":{"stage":"none","when":null},"read":{"price":false,"details":false,"document":false,"delay_complaint":false,"who_are_you":false,"bot_question":false,"angry":false,"wants_call":false},"stop":"no","declined":false,"commit":false,"asks_missing":[],"automated":false,"redirect":null}',
   '- "automated": true if their LAST message was written by a MACHINE, not a person: an auto-reply, an away / out-of-office message, "thank you for contacting us, please send an email to…", a ticket acknowledgement, a bot greeting or a numbered menu — in any language. It is a template that answers every sender the same way, so it shows NO interest and expects no reply. When true: action "ignore", reply "", intent "other". A real person who happens to mention an email address is NOT automated.',
   '- "redirect": when an automated message tells us where to go instead (an email address, a phone number, a web form), copy it EXACTLY; otherwise null.',
   '- "read": what their LAST message is doing, as true/false, judged from its MEANING in any language, spelling or slang: price (asks cost, fees, a rate, a budget or a quote), details (asks for information, an outline, a brochure, "send me…"), document (asks for a file we cannot attach), delay_complaint (complains about slow replies or being ignored), who_are_you, bot_question (asks whether they are talking to a bot or a human), angry (upset, rude, calls us a scam or spam), wants_call (asks to talk to a person or to be called).',
+  '- "declined": true if their LAST message is a polite NO to what we offered, in any language, without asking us to stop: "we already have it / already certified", "not needed", "no thanks", "not interested right now", "if we need it we will come back to you", "we are covered". It is NOT declined when they ask a question, raise a worry we can answer, ask for information, ask for a call, or say they will think about it / need time (that one is still open). When true: reply with ONE short, warm line that thanks them and leaves the door open — no question, no new pitch, no offer of a call, no promise — and set handoff false.',
   '- "stop": "yes" if, in ANY form — any language, spelling, slang, emoji or hint — they do not want us to message them any more (stop, do not message, remove me, wrong number, leave me alone, unsubscribe, I will block you, a spam complaint, "not interested, do not contact me"). "maybe" if they sound clearly fed up or say they are not interested but did not actually ask us to stop. Otherwise "no". When "yes" or "maybe": action "ignore" and reply "" — nothing is sent to them.',
   '- "commit": true ONLY for an unmistakable decision to buy or start now ("send the invoice", "send me the invoice", "let us start", "I will pay", "how do I pay", "sign me up") in any language — asking for the invoice or for how to pay IS a commitment. Hesitation, price questions and polite interest are false.',
   '- "asks_missing": which details ABOUT THE BUSINESS ITSELF they asked for, from: "address" (office location), "phone" (phone number or email), "hours" (opening hours), "licence" (licence or registration number). Empty if none.',
@@ -317,6 +321,8 @@ export const REPLY_SYSTEM = [
   "",
   "WHAT YOU CAN AND CANNOT DO (critical):",
   "- You can ONLY send text messages in this chat. You CANNOT send files, PDFs, outlines, brochures, quotes, images or links you were not given, and you cannot call.",
+  "- If they ask you to send something (a profile, brochure, quote, certificate) to an email address or number: you CANNOT. Never write that you have sent it, are sending it or will send it. Say plainly that you cannot send files from this chat and that a team member will send it to the address they gave, and set handoff true.",
+  "- Never claim you did something you did not do in this chat (sent, emailed, shared, booked, called). Never state a deadline, a regulation date or a statistic from general knowledge — only what the facts say.",
   "- NEVER promise something you cannot deliver in this very message. Never write 'I'll send it now / shortly / right away / in a moment'. If they ask for details or an outline, GIVE the useful content right now in 2-4 short lines (scope, timeline, what is included), then offer a call or say a team member will share the full document — and set handoff true.",
   "- Price: if a price or range is given in the facts, state it plainly first, then one line of what it depends on. If NO figure is given (Pricing NOT PROVIDED, or 'NO FIGURE IS PUBLISHED'), say clearly in the first sentence that you cannot share the price right now, give NO number, range, 'starting from' or estimate, say a team member will send an exact quote, ask ONE question about what they need, and set handoff true.",
   "- Never invent a price, date, guarantee, client name or number that is not in the facts. If you do not know, say so simply and say a team member will confirm — and set handoff true.",
@@ -477,6 +483,22 @@ export async function finalizeDecision(
     return d;
   }
 
+  // 00b. A POLITE NO ("we already have ISO", "if we need it we will come back"). Not an alert and not a reason to chase: the owner is not
+  //      pulled in, the reply is a short close with no question or pitch, and autoReply.ts closes the lead so no follow-up is ever sent.
+  //      (Live, 2026-11-13..27: such a lead got three more nudges, one quoting a deadline from general knowledge, and sat in "Needs you" for two weeks.)
+  if (d.declined && d.action === "reply") {
+    const asks = d.reply.includes("?") || offersCall(d.reply);
+    if (asks) {
+      const kept = sentencesOf(d.reply).filter((s) => !s.endsWith("?") && !offersCall(s)).join(" ").trim();
+      d = { ...d, reply: kept || CLOSE_LINE[ctx.lang], templated: kept ? d.templated : true };
+      note("polite no: question and pitch removed from the reply");
+    }
+  }
+  if (d.declined) {
+    d = { ...d, needs_human: false, call: { stage: "none", when: null } };
+    note("they said no thanks: lead closed, no follow-ups");
+  }
+
   // 0. TOO LONG FOR A CHAT. First, so every net below checks the text that will actually be sent. One rewrite asking for the
   //    short version; if the model still writes an essay, autoReply sends it as two or three short messages instead.
   if (d.action === "reply" && tooLongForChat(d.reply)) {
@@ -608,6 +630,13 @@ export async function finalizeDecision(
   if (d.action === "reply" && d.intent !== "meeting" && !ctx.callWanted && offersCall(d.reply) && (ctx.recentOut ?? []).some(offersCall)) {
     d = { ...d, reply: stripCallOffer(d.reply) };
     note("call offer removed: already offered");
+  }
+
+  // 2c. "I HAVE SENT IT". The assistant can only type here. A reply that says it sent / emailed / will send something is a lie the customer waits on:
+  //     it is replaced by the honest line, and a person is told to actually send it.
+  if (d.action === "reply" && claimsDelivery(d.reply)) {
+    d = { ...d, reply: NO_FILES_LINE[ctx.lang], templated: true, needs_human: true, reason: d.reason && !/sent|send/i.test(d.reason) ? `${d.reason} — they expect something to be sent` : d.reason || "they asked us to send something — please send it yourself" };
+    note("claimed to have sent something: replaced, a person must send it");
   }
 
   if (d.action === "reply" && !d.needs_human) {

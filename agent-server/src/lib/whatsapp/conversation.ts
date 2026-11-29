@@ -478,6 +478,38 @@ export function stripTimeProposals(text: string): string {
   return kept.join(" ").trim();
 }
 
+export const sentencesOf = sentences;
+
+/** A graceful one-line close for a customer who said no thanks. No question, no pitch. */
+export const CLOSE_LINE: Record<Lang, string> = {
+  en: "Understood, thank you for letting me know. If anything changes, just message us here.",
+  hinglish: "Samajh gaya, bataane ke liye shukriya. Agar kabhi zaroorat ho to yahin message kar dijiye.",
+  hi: "समझ गया, बताने के लिए धन्यवाद। कभी ज़रूरत हो तो यहीं संदेश कर दीजिए।",
+  ur: "Samajh gaya, batane ka shukriya. Agar kabhi zaroorat ho to yahin message kar dijiye.",
+};
+
+/** The honest answer to "send it to this email": the assistant cannot, a person will. */
+export const NO_FILES_LINE: Record<Lang, string> = {
+  en: "Thank you. I can't send files or emails from this chat, so I've passed your request to our team and a team member will send it to the address you gave.",
+  hinglish: "Shukriya. Main is chat se file ya email nahi bhej sakta, isliye aapki request team ko de di hai — team ka koi member aapke diye address par bhej dega.",
+  hi: "धन्यवाद। मैं इस चैट से फ़ाइल या ईमेल नहीं भेज सकता, इसलिए आपकी request टीम को दे दी है — टीम का कोई सदस्य आपके दिए पते पर भेज देगा।",
+  ur: "Shukriya. Main is chat se file ya email nahi bhej sakta, isliye aap ki request team ko de di hai — team ka koi member aap ke diye address par bhej dega.",
+};
+
+/** The assistant says it SENT / EMAILED / SHARED something, or is about to. It can only type in this chat: a profile "sent to info@x.com" is a lie the
+ *  customer will wait on (live, 2026-11-13: "We have sent our company profile to info@0g.ae"). Questions and "a team member will send" are fine. */
+export function claimsDelivery(text: string): boolean {
+  return sentences(String(text ?? "").replace(/[’]/g, "'")).some((s) => {
+    const t = s.toLowerCase();
+    if (t.endsWith("?")) return false;
+    if (/\b(team member|colleague|someone|our team|the team|manager)\b/.test(t)) return false;
+    if (/\b(?:i|we)(?:'ve|\s+have|\s+had)?\s+(?:just\s+|already\s+)?(?:sent|emailed|mailed|shared|forwarded|attached)\b/.test(t)) return true;
+    if (/\b(?:i|we)(?:'ll|\s+will|\s+am going to|\s+are going to)\s+(?:send|email|mail|share|forward)\b/.test(t)) return true;
+    if (/\b(?:i am|i'm|we are|we're)\s+(?:sending|emailing|sharing|forwarding)\b/.test(t)) return true;
+    return false;
+  });
+}
+
 /** Small talk answered as if the assistant had a life: "Haan dekha, kya match tha!", "last over tak
  *  gaya". It is an assistant: it has watched, eaten and visited nothing. */
 export function claimsExperience(text: string): boolean {
