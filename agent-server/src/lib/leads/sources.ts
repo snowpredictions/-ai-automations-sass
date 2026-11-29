@@ -518,7 +518,9 @@ const serperDeadKeys = new Set<string>();
 const SERPER_HOST = "google.serper.dev";
 const SERPER_GAP_MS = 400;
 
-export async function serperSearch(icp: Icp, limit: number, fetchImpl: typeof fetch = fetch): Promise<Candidate[]> {
+/** `page` > 1 asks Serper for the NEXT page of the same query (the top-up rounds in agents/leads.ts). Page 1 keeps the exact request
+ *  and cache key it always had. */
+export async function serperSearch(icp: Icp, limit: number, fetchImpl: typeof fetch = fetch, page = 1): Promise<Candidate[]> {
   const keys = serperKeys().filter((k) => !serperDeadKeys.has(k));
   if (!keys.length) return [];
   const out: Candidate[] = [];
@@ -528,7 +530,7 @@ export async function serperSearch(icp: Icp, limit: number, fetchImpl: typeof fe
   for (const term of icp.searchTerms) {
     if (out.length >= limit) break;
     const q = icp.geo ? `${term} in ${icp.geo}` : term;
-    const cacheKey = `serper:${q.toLowerCase()}:${limit}`;
+    const cacheKey = `serper:${q.toLowerCase()}:${limit}${page > 1 ? `:p${page}` : ""}`;
     const hit = cached<Candidate[]>(cacheKey);
     const rows =
       hit ??
@@ -541,7 +543,7 @@ export async function serperSearch(icp: Icp, limit: number, fetchImpl: typeof fe
             const res = await fetchImpl(`https://${SERPER_HOST}/places`, {
               method: "POST",
               headers: { "X-API-KEY": key, "Content-Type": "application/json" },
-              body: JSON.stringify({ q, ...(gl ? { gl } : {}) }),
+              body: JSON.stringify({ q, ...(gl ? { gl } : {}), ...(page > 1 ? { page } : {}) }),
               signal: AbortSignal.timeout(15_000),
             });
             if (res.status === 402 || res.status === 429) {
@@ -774,7 +776,7 @@ const WEB_TERMS_PER_RUN = 2;
  *  with "contact" finds the ones that publish how to reach them, which is exactly the page the
  *  research step needs an email or a form from. Results are deduped by domain, so a company that
  *  turns up for both phrasings is one lead. */
-export async function webSearch(icp: Icp, limit: number, fetchImpl: typeof fetch = fetch): Promise<Candidate[]> {
+export async function webSearch(icp: Icp, limit: number, fetchImpl: typeof fetch = fetch, page = 1): Promise<Candidate[]> {
   if (!webSearchEnabled()) return [];
   const out: Candidate[] = [];
   const seen = new Set<string>();
@@ -787,12 +789,12 @@ export async function webSearch(icp: Icp, limit: number, fetchImpl: typeof fetch
       // Without them the result filter in webResultToCandidate does the same job after the fact.
       const q = process.env.LEADS_WEB_OPERATORS === "1" ? `${phrasing} ${WEB_EXCLUDE}` : phrasing;
       if (out.length >= limit) break;
-      const cacheKey = `web:${q.toLowerCase()}:${gl ?? ""}`;
+      const cacheKey = `web:${q.toLowerCase()}:${gl ?? ""}${page > 1 ? `:p${page}` : ""}`;
       const hit = cached<Candidate[]>(cacheKey);
       const rows =
         hit ??
         (await throttled(SERPER_HOST, SERPER_GAP_MS, async () => {
-          const json = await serperCall("search", { q, num: 20, ...(gl ? { gl } : {}) }, fetchImpl);
+          const json = await serperCall("search", { q, num: 20, ...(gl ? { gl } : {}), ...(page > 1 ? { page } : {}) }, fetchImpl);
           return Array.isArray(json?.organic) ? json.organic.map(webResultToCandidate).filter((c: Candidate | null): c is Candidate => !!c) : ([] as Candidate[]);
         }));
       if (!hit) remember(cacheKey, rows);
@@ -1303,6 +1305,40 @@ export async function discover(icp: Icp, limit: number, deps: DiscoverDeps = {})
     ...jobsRows, ...osmRows,
   ];
   return { candidates, reports };
+}
+
+/** A TOP-UP round: the NEXT page of the two sources that can page (Google Maps and web search, both via Serper), nothing else.
+ *  The other sources (competitor clients, directories, LinkedIn, news, Places, jobs, OpenStreetMap) return the same rows every
+ *  time or cost a model call, so asking them again would only produce duplicates and spend quota. Never throws. */
+export async function discoverMore(icp: Icp, limit: number, page: number, deps: Pick<DiscoverDeps, "fetchImpl"> = {}): Promise<DiscoverResult> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const reports: SourceReport[] = [];
+  const serperRows: Candidate[] = [];
+  const webRows: Candidate[] = [];
+
+  let serperNote = "no SERPER_API_KEY";
+  if (serperConfigured()) {
+    try {
+      serperRows.push(...(await serperSearch(icp, limit, fetchImpl, page)));
+      serperNote = serperRows.length ? `Google Maps, page ${page}` : `Google Maps had nothing more on page ${page}`;
+    } catch (e: any) {
+      serperNote = `Serper failed: ${String(e?.message ?? e).slice(0, 120)}`;
+    }
+  }
+  reports.push({ id: "serper", label: "Google Maps (Serper)", configured: serperConfigured(), wired: true, envVars: ["SERPER_API_KEY"], used: serperConfigured(), found: serperRows.length, note: serperNote });
+
+  let webNote = webSearchEnabled() ? "" : "web search is off";
+  if (webSearchEnabled()) {
+    try {
+      webRows.push(...(await webSearch(icp, limit, fetchImpl, page)));
+      webNote = webRows.length ? `Web search, page ${page}` : `Web search had nothing more on page ${page}`;
+    } catch (e: any) {
+      webNote = `Web search failed: ${String(e?.message ?? e).slice(0, 120)}`;
+    }
+  }
+  reports.push({ id: "web", label: "Web search", configured: serperConfigured(), wired: true, envVars: ["SERPER_API_KEY"], used: webSearchEnabled(), found: webRows.length, note: webNote });
+
+  return { candidates: blend([{ rows: rankByQuality(webRows), weight: 2 }, { rows: rankByQuality(serperRows), weight: 1 }]), reports };
 }
 
 /** One line per source for the agent's output and the chat card. */

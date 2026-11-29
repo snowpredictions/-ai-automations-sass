@@ -7,7 +7,8 @@ import { loadActiveProfile, saveProfile, buyerProfileUsable, type SiteProfile } 
 import { draftBuyerProfile } from "../lib/leads/buyerProfile.js";
 import { buildIcp, buildIcpFromBuyerSegment, describeIcp } from "../lib/leads/icp.js";
 import { getLeadSettings, patchLeadSettings, leadsDailyStatus, addCompetitorSites } from "../lib/outreach/settings.js";
-import { discover, describeSources, fetchPageForResearch, countryForGeo, serperConfigured } from "../lib/leads/sources.js";
+import { discover, discoverMore, describeSources, fetchPageForResearch, countryForGeo, serperConfigured, type SourceReport } from "../lib/leads/sources.js";
+import { maxRounds, shouldTopUp, newSeen, markSeen, pickNew, mergeResults, shortfallNote } from "../lib/leads/topup.js";
 import { expandTerms } from "../lib/leads/queryExpand.js";
 import { directoryConfigured } from "../lib/leads/discoverySources.js";
 import { buildFindLeadsOutput, runPipeline, type LeadRecord, type PipelineDeps } from "../lib/leads/pipeline.js";
@@ -207,25 +208,12 @@ export class LeadsAgent extends Agent {
       return true;
     });
 
-    if (!fresh.length) {
-      ctx.progress(1, "Nothing found");
-      return {
-        leads: [],
-        found: 0,
-        considered: candidates.length,
-        sources,
-        icp: describeIcp(icp),
-        warnings,
-        sent: false as const,
-        note:
-          candidates.length > 0
-            ? "Everything the search found is already in your leads list."
-            : `Nothing found for "${icp.industry}"${icp.geo ? ` in ${icp.geo}` : ""} — try a broader category or a different area.`,
-      };
+    // NOTE: an empty `fresh` is no longer the end. "Everything on page 1 is already in your list" is exactly the case the top-up rounds
+    // below exist for; the "nothing found" answer is given only after they have run.
+    if (fresh.length) {
+      ctx.onProgress({ phase: "research", label: `${fresh.length} found — reading their websites...`, candidates: fresh.length });
+      ctx.progress(0.25, `${fresh.length} found — reading their websites`);
     }
-
-    ctx.onProgress({ phase: "research", label: `${fresh.length} found — reading their websites...`, candidates: fresh.length });
-    ctx.progress(0.25, `${fresh.length} found — reading their websites`);
 
     // ── 5 · the pipeline ──────────────────────────────────────────────────────────────────
     // Scrapling service (scrapling-service/), opt-in via SCRAPLING_SERVICE_URL — reads a lead's
@@ -252,9 +240,11 @@ export class LeadsAgent extends Agent {
     // buyers on later runs. A do-not-contact hit is a rejected domain, not necessarily a competitor.
     const competitorDomains = new Set<string>();
 
-    const result = await runPipeline({
-      candidates: fresh,
-      icp,
+    // One round of the pipeline over `cands`, stopping at `target` leads. The first round targets the whole ask; a top-up round targets
+    // only what is still missing (the pipeline's own ceiling and the RunLedger both use that smaller number).
+    const runRound = (cands: typeof fresh, target: number) => runPipeline({
+      candidates: cands,
+      icp: { ...icp, count: target },
       identity,
       deps,
       knownDomains,
@@ -264,7 +254,7 @@ export class LeadsAgent extends Agent {
       suppression,
       // The ceiling is the smaller of what was asked for and what policy allows — a plan limit
       // could lower this further, never raise it (compliance.RunLedger clamps).
-      ledger: new RunLedger({ maxPerRun: Math.min(icp.count, POLICY.MAX_PER_RUN) }),
+      ledger: new RunLedger({ maxPerRun: Math.min(target, POLICY.MAX_PER_RUN) }),
       onLead: (lead) => {
         found.push(lead);
         // One event per user-meaningful thing (base.ts): the Leads list builds itself in front
@@ -293,6 +283,66 @@ export class LeadsAgent extends Agent {
       onProgress: (done, total, label) => ctx.onProgress({ phase: "pipeline", label, done, total, considered: done }),
     });
 
+    // ── 5b · TOP-UP ROUNDS ─────────────────────────────────────────────────────────────────
+    // The gates above are strict on purpose, so one search often yields fewer leads than asked (live: 92 candidates, 48 already in the
+    // list, 21 not a fit, 15 with no readable site → 7 leads for a target of 10). When a round falls short we ask Serper for the NEXT page
+    // of the same searches and run the SAME pipeline over the businesses not seen yet — nothing is loosened. Stops at the target, at
+    // LEADS_TOPUP_ROUNDS rounds (default 3, 1 = off), after 4 minutes, or as soon as a page brings nothing new.
+    const rounds = maxRounds();
+    const startedAt = Date.now();
+    const seen = newSeen();
+    markSeen(seen, candidates);
+    const extraReports: SourceReport[] = [];
+    let extraCandidates = 0;
+    let alreadyKnownEarly = candidates.length - fresh.length; // dropped before round 1 by the name/phone pre-filter
+    let roundNo = 1;
+    let lastNew: number | null = fresh.length;
+    let result = await runRound(fresh, icp.count);
+
+    while (shouldTopUp({ found: result.leads.length, target: icp.count, round: roundNo, rounds, elapsedMs: Date.now() - startedAt, lastRoundNew: lastNew })) {
+      roundNo += 1;
+      ctx.onProgress({ phase: "discover", label: `${result.leads.length} of ${icp.count} so far — looking for more (round ${roundNo} of ${rounds})...`, done: result.leads.length, total: icp.count, found: result.leads.length });
+      const more = await discoverMore(icp, discoverLimit, roundNo);
+      extraReports.push(...more.reports);
+      const picked = pickNew(more.candidates, seen, { domains: knownDomains, phones: knownPhones, names: knownNames });
+      extraCandidates += more.candidates.length;
+      alreadyKnownEarly += picked.alreadyKnown;
+      lastNew = picked.fresh.length;
+      ctx.log(`top-up round ${roundNo}: ${more.candidates.length} candidates, ${picked.fresh.length} new (${picked.alreadyKnown} already in your list, ${picked.repeats} seen before) — ${result.leads.length}/${icp.count} leads so far`);
+      if (!picked.fresh.length) break;
+
+      const next = await runRound(picked.fresh, icp.count - result.leads.length);
+      // What this round found is "known" for the next one (the pipeline's own per-run memory does not carry across calls).
+      for (const l of next.leads) {
+        const d = l.domain ? stripWww(l.domain) : domainOf(l.website);
+        if (d) knownDomains.add(d);
+        const p = phoneKey(l.phone);
+        if (p) knownPhones.add(p);
+        const n = nameKey(l.company || l.name);
+        if (n) knownNames.add(n);
+      }
+      result = mergeResults(result, next);
+    }
+    if (roundNo > 1) ctx.log(`top-up finished after ${roundNo} round(s): ${result.leads.length}/${icp.count} leads`);
+
+    // Nothing was even looked at: say so, as before.
+    if (!result.leads.length && result.stats.considered === 0) {
+      ctx.progress(1, "Nothing found");
+      return {
+        leads: [],
+        found: 0,
+        considered: candidates.length + extraCandidates,
+        sources: describeSources([...reports, ...extraReports]),
+        icp: describeIcp(icp),
+        warnings,
+        sent: false as const,
+        note:
+          candidates.length + extraCandidates > 0
+            ? "Everything the search found is already in your leads list."
+            : `Nothing found for "${icp.industry}"${icp.geo ? ` in ${icp.geo}` : ""} — try a broader category or a different area.`,
+      };
+    }
+
     if (competitorDomains.size) {
       try {
         await addCompetitorSites(tenantId, [...competitorDomains], tenant?.website_url ? domainOf(tenant.website_url) : null);
@@ -316,12 +366,19 @@ export class LeadsAgent extends Agent {
     for (const l of result.leads) keptBySource[l.source] = (keptBySource[l.source] ?? 0) + 1;
     ctx.log(`leads by source: ${Object.entries(keptBySource).map(([s, n]) => `${s}=${n}`).join(", ") || "none"}`);
 
+    // Fewer than asked? Say exactly why, in one sentence, instead of leaving the owner to wonder.
+    const shortfall = shortfallNote({ target: icp.count, found: result.leads.length, considered: candidates.length + extraCandidates, rounds: roundNo, dropped: result.dropped, alreadyKnownEarly });
+
     const output = buildFindLeadsOutput({
       result,
       icpLabel: describeIcp(icp),
-      sources: describeSources(reports, keptBySource),
-      warnings: [...warnings, ...(saved.warning ? [saved.warning] : [])],
-      considered: candidates.length,
+      sources: describeSources([...reports, ...extraReports], keptBySource),
+      warnings: [
+        ...warnings,
+        ...(shortfall ? [shortfall] : []),
+        ...(saved.warning ? [saved.warning] : []),
+      ],
+      considered: candidates.length + extraCandidates,
     });
 
     return { ...output, saved: saved.count };
