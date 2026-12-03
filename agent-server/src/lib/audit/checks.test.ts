@@ -21,7 +21,8 @@ function good(url: string, title: string, extra = ""): AuditPage {
   return page(
     url,
     `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` +
-      `<title>${title} — Example Roofing, Springfield</title><meta name="description" content="A description of ${title}."><link rel="canonical" href="${url}"></head>` +
+      `<title>${title} — Example Roofing, Springfield</title><meta name="description" content="A description of ${title}."><link rel="canonical" href="${url}">` +
+      `<meta property="og:title" content="${title}"><meta property="og:image" content="${ORIGIN}/og.jpg"><script type="application/ld+json">{"@type":"WebPage"}</script></head>` +
       `<body><h1>About ${title}</h1>${body}${extra}</body></html>`
   );
 }
@@ -680,4 +681,17 @@ test("no website on file is a sentence to the user, not an exception", () => {
   const fine = auditTarget("example.com");
   assert.equal(fine.ok, true);
   assert.equal(fine.ok ? fine.origin : "", "https://example.com");
+});
+
+test("a Disallow: / aimed at one named bot does not mean the whole site is blocked", () => {
+  const robotsTxt = ["User-agent: *", "Allow: /", "", "User-agent: GPTBot", "Disallow: /"].join("\n");
+  const r = auditSite([good(`${ORIGIN}/`, "Home")], { ...CTX, robotsTxt });
+  assert.equal(r.issues.some((i) => i.id === "robots-blocks-all"), false);
+});
+
+test("external-nofollow means EVERY outgoing link, and a decorative alt is not a missing one", () => {
+  const mixed = good(`${ORIGIN}/`, "Home", `<a href="https://a.example/" rel="nofollow">Partner A</a><a href="https://b.example/">Partner B</a><img src="/x.png" alt="">`);
+  const r = auditSite([mixed], CTX);
+  assert.equal(r.issues.some((i) => i.id === "external-nofollow"), false);
+  assert.equal(r.issues.some((i) => i.id === "image-no-alt"), false);
 });

@@ -142,13 +142,16 @@ export async function logJobError(id: string | undefined, detail: JobErrorDetail
  *  fact died hours earlier). pg-boss's retry, if any, is a separate row with its own attempt
  *  number, so closing these is correct, not destructive. Rows younger than GRACE_MS are left
  *  alone — a job that started seconds before boot might belong to this very process. */
-export async function sweepOrphanedJobs(bootedAt = new Date()): Promise<number> {
+export async function sweepOrphanedJobs(bootedAt = new Date(), agents?: string[]): Promise<number> {
   const GRACE_MS = 60_000;
   const before = new Date(bootedAt.getTime() - GRACE_MS).toISOString();
   // Read first, so the row keeps its own `progress` (which step it was on, and when) and its
   // `attempt` — the Audit page's error card shows where the run stopped, and the daily-cap
   // count reads the attempt number.
-  const { data: rows, error } = await supabase.from("jobs_log").select("id, agent, detail").eq("status", "running").lt("created_at", before);
+  let query = supabase.from("jobs_log").select("id, agent, detail").eq("status", "running").lt("created_at", before);
+  // With two services, each closes only the rows of the queues it works: the other one is alive.
+  if (agents) query = query.in("agent", agents);
+  const { data: rows, error } = await query;
   if (error) {
     console.error("[jobsLog] orphan sweep failed:", error.message);
     return 0;

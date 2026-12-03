@@ -92,8 +92,9 @@ boss ──► keyword ──► [optional human keyword choice] ──► write
 | quality gate | Word count, structure, links — measurable checks only | ⚠️ Structural subset |
 | publish | WordPress REST or signed webhook | ✅ Real |
 | `crawler` | Deep site crawl + embeddings into pgvector | ✅ Real |
+| `seo` | Uptime, decay detection | ⛔ Stub |
 | `social` | Multi-platform posting | ⛔ Stub |
-| `seo` | Site audits, uptime, decay detection | ⛔ Stub |
+| `audit` | Site audit: crawl, broken links, Chrome DevTools MCP browser tests, Chrome UX Report; weekly | ✅ Real (needs migration 045; `CRUX_API_KEY` for real-visitor data) |
 | `leads` | ICP discovery, enrichment, scoring | ⛔ Stub |
 | MenCra chat | Manager that starts real jobs from natural language (EN / Hinglish / Roman Urdu) | ✅ Real |
 

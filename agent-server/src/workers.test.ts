@@ -15,10 +15,15 @@ const { concurrencyFor, withCost } = await import("./workers.js");
 
 test("every non-writer agent stays at 2, unaffected by WRITER_CONCURRENCY", () => {
   process.env.WRITER_CONCURRENCY = "8";
-  for (const type of ["boss", "keyword", "social", "seo", "leads", "crawler", "analyst", "publish", "audit"] as const) {
+  for (const type of ["boss", "keyword", "social", "seo", "leads", "crawler", "analyst", "publish"] as const) {
     assert.equal(concurrencyFor(type), 2);
   }
   delete process.env.WRITER_CONCURRENCY;
+});
+
+test("the audit runs one at a time unless the service is given room", () => {
+  delete process.env.AUDIT_CONCURRENCY;
+  assert.equal(concurrencyFor("audit"), 1);
 });
 
 test("writer defaults to 4 (the plan's floor) with no env var set", () => {

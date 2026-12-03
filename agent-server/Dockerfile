@@ -24,7 +24,7 @@
 # ships python3 3.13.5 and chromium 154, both verified on packages.debian.org before this change.
 FROM node:22-trixie-slim
 
-# chromium -> lib/audit/performance.ts runs real Lighthouse. Without a browser the audit still
+# chromium -> lib/audit/devtools.ts drives it through Chrome DevTools MCP. Without a browser the audit still
 #             works (the deterministic catalogue in lib/audit/checks.ts needs none) but the
 #             performance pass reports itself as skipped.
 # python3  -> src/lib/research/conduct_research.py, Mr. Writer's gpt-researcher step.

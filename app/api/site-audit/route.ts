@@ -63,7 +63,7 @@ export async function GET(req: Request) {
     });
   }
 
-  const [{ data: latest, error }, { data: history }, { data: tenant }] = await Promise.all([
+  const [{ data: latest, error }, { data: history }, { data: tenant }, ignores] = await Promise.all([
     supabase
       .from("site_audits")
       .select("id, score, previous_score, pages_checked, blocks, warns, issues, run, summary, created_at")
@@ -85,12 +85,13 @@ export async function GET(req: Request) {
     // was stored (owner, 2026-09-04: "your site kyun aata hai, uski jagah site ka name").
     // Still the tenant's own real address, never a placeholder.
     supabase.from("tenants").select("website_url").eq("id", tenantId).maybeSingle(),
+    supabase.from("site_audit_ignores").select("check_id").eq("tenant_id", tenantId),
   ]);
 
   // 020 not applied yet is a fact about the database, not a broken page — the same handling
   // the Site Brain route gives 019.
   if (error && (error as any).code === MISSING_TABLE) {
-    return NextResponse.json({ ok: true, schemaReady: false, latest: null, history: [] });
+    return NextResponse.json({ ok: true, schemaReady: false, latest: null, history: [], ignored: [], canIgnore: false });
   }
   if (error) {
     console.error("[site-audit] read failed:", error.message);
@@ -100,6 +101,9 @@ export async function GET(req: Request) {
   return NextResponse.json({
     ok: true,
     schemaReady: true,
+    // Without migration 045 there is nowhere to remember an ignore, so the button is not offered.
+    ignored: (ignores.data ?? []).map((r: any) => String(r.check_id)),
+    canIgnore: !ignores.error,
     latest: latest
       ? {
           id: String(latest.id),
@@ -110,13 +114,14 @@ export async function GET(req: Request) {
           warns: Number(latest.warns) || 0,
           issues: Array.isArray(latest.issues) ? latest.issues : [],
           skipped: Array.isArray((latest.run as any)?.skipped) ? (latest.run as any).skipped : [],
-          // Real Lighthouse results (agent-server/src/lib/audit/performance.ts) — already
-          // stored in `run.performance` since that file shipped, never surfaced here until now.
-          performance: Array.isArray((latest.run as any)?.performance) ? (latest.run as any).performance : [],
-          // Two-stage save (agents/audit.ts, 2026-09-05): true while the crawl report is filed
-          // and the browser phase is still running — or forever, if that phase never came back
-          // (OOM/restart). Absent on rows from before the split → false.
-          performancePending: (latest.run as any)?.performancePending === true,
+          // 2 = the Chrome DevTools engine (it all lives in `run`). Older rows have no browser
+          // results, and the page says so instead of showing empty ones.
+          engine: Number((latest.run as any)?.engine) || 1,
+          lab: Array.isArray((latest.run as any)?.lab) ? (latest.run as any).lab : [],
+          // True while the browser phase is still running, or forever if it never came back.
+          labPending: (latest.run as any)?.labPending === true,
+          field: (latest.run as any)?.field ?? null,
+          links: (latest.run as any)?.links ?? null,
           startedAt: typeof (latest.run as any)?.started_at === "string" ? (latest.run as any).started_at : null,
           // Real per-page crawl summary (status/redirect/response time/hasIssue/blocked) — the
           // Crawled Pages breakdown and the "see more" full-page popup both read this.
@@ -135,10 +140,6 @@ export async function GET(req: Request) {
           // robots.ts) — null when robots.txt could not be read, never an empty array standing
           // in for "everything's fine".
           aiSearch: Array.isArray((latest.run as any)?.aiSearch) ? (latest.run as any).aiSearch : null,
-          // The full check catalogue that run could have made (id/category/severity) — the exact
-          // denominator for thematic-report % rings. Empty on older rows; the page then says so
-          // instead of computing a % over a denominator it does not have.
-          catalogue: Array.isArray((latest.run as any)?.catalogue) ? (latest.run as any).catalogue : [],
           // Per-category health, computed by the same arithmetic as the headline score
           // (agent-server checks.ts, 2026-09-05). Empty on older rows; the page then falls
           // back to the checks-that-did-not-fire fraction it used to compute itself.
@@ -148,7 +149,6 @@ export async function GET(req: Request) {
           // rather than guessed.
           trigger: (latest.run as any)?.trigger === "schedule" ? "schedule" : (latest.run as any)?.trigger === "manual" ? "manual" : null,
           seconds: Number((latest.run as any)?.seconds) || null,
-          summary: latest.summary ?? null,
           createdAt: latest.created_at,
         }
       : null,

@@ -244,7 +244,7 @@ export type GscRow = { key: string; clicks: number; impressions: number; ctr: nu
 export async function searchAnalytics(
   token: string,
   siteUrl: string,
-  dimension: "query" | "page",
+  dimension: "query" | "page" | "date",
   startDate: string,
   endDate: string,
   rowLimit = 200
@@ -261,6 +261,18 @@ export async function searchAnalytics(
     ctr: r.ctr ?? 0,
     position: r.position ?? 0,
   }));
+}
+
+/** What Google's index says about one page (URL Inspection API; 2,000 a day per property,
+ *  readable with the same read-only scope as the rest of Search Console). */
+export async function inspectUrl(token: string, siteUrl: string, url: string): Promise<{ verdict: string; coverageState: string }> {
+  const data = await gapi<{ inspectionResult?: { indexStatusResult?: { verdict?: string; coverageState?: string } } }>(
+    "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect",
+    token,
+    { method: "POST", body: JSON.stringify({ inspectionUrl: url, siteUrl }) }
+  );
+  const r = data.inspectionResult?.indexStatusResult;
+  return { verdict: r?.verdict ?? "VERDICT_UNSPECIFIED", coverageState: r?.coverageState ?? "Google gave no answer" };
 }
 
 /** GA4 properties, flattened out of the account -> property tree the Admin API returns. */

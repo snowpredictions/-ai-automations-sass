@@ -9,6 +9,7 @@ import { SocialAgent } from "./agents/social.js";
 import { SeoAgent } from "./agents/seo.js";
 import { LeadsAgent } from "./agents/leads.js";
 import { AuditAgent } from "./agents/audit.js";
+import { agentRole, agentsFor } from "./lib/agentRole.js";
 import { ImageAgent } from "./agents/image.js";
 import { StoryAgent } from "./agents/story.js";
 import { CrawlerAgent } from "./agents/crawler.js";
@@ -279,6 +280,9 @@ const WRITER_CONCURRENCY_MIN = 4;
 const WRITER_CONCURRENCY_MAX = 8;
 
 export function concurrencyFor(type: AgentType): number {
+  // One audit at a time per service: each one drives a real Chrome. Add replicas, or raise
+  // AUDIT_CONCURRENCY on a bigger machine.
+  if (type === "audit") return Math.min(4, Math.max(1, Number(process.env.AUDIT_CONCURRENCY) || 1));
   if (type !== "writer") return DEFAULT_CONCURRENCY;
   const requested = Number(process.env.WRITER_CONCURRENCY);
   const fallback = Number.isFinite(requested) && requested > 0 ? requested : WRITER_CONCURRENCY_MIN;
@@ -287,7 +291,9 @@ export function concurrencyFor(type: AgentType): number {
 
 export async function startWorkers() {
   await ensureBossStarted();
-  for (const type of AGENT_TYPES) {
+  const role = agentRole();
+  const mine = agentsFor(role);
+  for (const type of mine) {
     // batchSize:1 (default) — handler gets a 1-element array.
     // includeMetadata gives the handler retryCount — without it a retry is indistinguishable
     // from a brand-new job, which is exactly why the dashboard looked like it was failing
@@ -295,6 +301,11 @@ export async function startWorkers() {
     await boss.work<AgentJobData>(type, { localConcurrency: concurrencyFor(type), includeMetadata: true, ...WORKER_POLLING }, async ([job]) =>
       processJob(type, job as JobWithMetadata<AgentJobData>)
     );
+  }
+
+  if (role === "audit") {
+    console.log("[workers] audit service: only the audit queue is being worked here");
+    return;
   }
 
   // The brain's own queue carries no work, only "look at task X again" — that is how a retry
@@ -325,5 +336,5 @@ export async function startWorkers() {
     }
   });
 
-  console.log(`[workers] pg-boss workers started — agents: ${AGENT_TYPES.join(", ")}, plus ${BRAIN_QUEUE}, ${WA_AUTOREPLY_QUEUE}`);
+  console.log(`[workers] pg-boss workers started — agents: ${mine.join(", ")}, plus ${BRAIN_QUEUE}, ${WA_AUTOREPLY_QUEUE}`);
 }

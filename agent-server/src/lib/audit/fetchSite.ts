@@ -11,6 +11,7 @@
  */
 
 import { normalizeSiteUrl } from "../crawl.js";
+import { safeFetch } from "../net/guard.js";
 import type { AuditPage, SiteContext } from "./checks.js";
 
 export const AUDIT_UA = "MenCraAuditBot/1.0 (+https://mencra.com/bot; site audit for the site's own owner)";
@@ -41,7 +42,7 @@ export type Fetcher = typeof fetch;
 
 /** One page, with everything the checks need and nothing they do not. Never throws: a page
  *  that cannot be read is a finding (`status: null`), not an exception that ends the audit. */
-export async function fetchAuditPage(url: string, fetchImpl: Fetcher = fetch): Promise<AuditPage> {
+export async function fetchAuditPage(url: string, fetchImpl: Fetcher = safeFetch): Promise<AuditPage> {
   const started = Date.now();
   try {
     const res = await fetchImpl(url, {
@@ -69,7 +70,7 @@ export async function fetchAuditPage(url: string, fetchImpl: Fetcher = fetch): P
 }
 
 /** robots.txt and sitemap.xml — the two files that decide whether any of the rest matters. */
-export async function fetchSiteContext(origin: string, fetchImpl: Fetcher = fetch): Promise<SiteContext> {
+export async function fetchSiteContext(origin: string, fetchImpl: Fetcher = safeFetch): Promise<SiteContext> {
   const read = async (path: string): Promise<string | null> => {
     try {
       const res = await fetchImpl(origin + path, {
@@ -174,7 +175,7 @@ export function chooseUrls(origin: string, sitemapUrls: string[] | null, crawled
 export async function fetchAllPages(
   urls: string[],
   onPage: (done: number, total: number, url: string) => void,
-  fetchImpl: Fetcher = fetch,
+  fetchImpl: Fetcher = safeFetch,
 ): Promise<AuditPage[]> {
   const pages: AuditPage[] = [];
   for (const url of urls) {

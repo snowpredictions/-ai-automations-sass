@@ -31,7 +31,8 @@ copying anything in; a repo that is not listed here is not cleared for use.
 | assafelovic/gpt-researcher | Apache-2.0 | Mr. Research / Writer research step | dependency, no copy |
 | langchain-ai/social-media-agent | MIT | Mr. Social flow (pattern only) | pattern only |
 | AI-Powered open-seo clustering / SerpBear | MIT | Mr. Keyword clustering + rank tracking | pattern / dependency |
-| unlighthouse | MIT | Mr. Audit page scans | dependency |
+| ChromeDevTools/chrome-devtools-mcp | Apache-2.0 | Site audit browser tests | dependency, no copy |
+| modelcontextprotocol/typescript-sdk | MIT | MCP client for the above | dependency, no copy |
 | mendableai/fire-enrich | MIT | Mr. Lead enrichment pattern | pattern only |
 
 When one of these moves from "pattern" to copied code, add a full section above with the

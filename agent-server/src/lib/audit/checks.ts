@@ -13,7 +13,7 @@
  *   · Severity is "block" | "warn" | "info". "info" is a note or a check we could not run —
  *     it is shown, and it costs nothing.
  *   · Every failing check carries a FIX someone can act on today.
- *   · Score is 100 − 25·block − 5·warn, clamped to 0..100.
+ *   · Score is the average health of the crawled pages (see the SITE HEALTH comment below).
  *
  *  WHAT IS DELIBERATELY NOT HERE, AND WHY
  *
@@ -26,7 +26,7 @@
  *  only shows after hydration need a real browser, and are NOT approximated here — a
  *  "performance score" derived from HTML size would be a made-up number dressed as a
  *  measurement, which is the one thing this product cannot afford to ship. That real
- *  measurement is lib/audit/performance.ts (2026-08-28, real `lighthouse`, not a stub); its
+ *  measurement is lib/audit/devtools.ts (Chrome DevTools MCP); its
  *  issues arrive here as the optional `performance` argument to `auditSite()` below, kept
  *  separate so this file never has to import a browser to stay true to its own name.
  *  `skipped` still says so in words on any report where the browser genuinely could not launch
@@ -92,8 +92,8 @@ export type AuditIssue = {
   /** Semrush's own thematic-report taxonomy (MASTER_PLAN §27) — Crawlability, HTTPS, Performance,
    *  Core Web Vitals, Internal Linking, On-Page SEO, Content, Technical SEO. Looked up by id from
    *  CHECK_CATEGORY at the end of auditSite(), so a check written anywhere (this file,
-   *  performance.ts, the inline robots finding) gets one from the same table. Optional on the
-   *  TYPE because every construction site (the `issue()` closure, performance.ts's
+   *  devtools.ts, the inline robots finding) gets one from the same table. Optional on the
+   *  TYPE because every construction site (the `issue()` closure, devtools.ts's
    *  issuesFromVitals, the inline robots finding) builds the issue first and the lookup stamps
    *  it last — but every issue that leaves auditSite() has one, and checks.test.ts pins that. */
   category?: string;
@@ -132,7 +132,7 @@ export type AuditResult = {
   /** Every URL that appears in at least one on-page issue's FULL affected-page list — computed
    *  from the same data each `issue()` call already builds, before PAGE_SAMPLE trims what is
    *  shown, so this is exact, not a sample-union that undercounts. Real Core Web Vitals issues
-   *  (from lib/audit/performance.ts, only ~10 pages sampled) are deliberately excluded — mixing
+   *  (from lib/audit/devtools.ts, only ~10 pages sampled) are deliberately excluded — mixing
    *  a 10-page performance sample into a 50-200 page crawl breakdown would misrepresent both.
    *  Used by the report page's Crawled Pages "Have issues" bucket (2026-09-05). */
   pagesWithIssues: string[];
@@ -167,7 +167,7 @@ const HEALTH_FILE_BLOCK = 25;
 /** Semrush's own thematic-report taxonomy, one entry per check this catalogue makes — MASTER_PLAN
  *  §27's own tables, transcribed. Every id here must match the `issue(...)` id it labels (the
  *  test in checks.test.ts pins that: a check that fires with no category fails the build). The
- *  four `performance.ts` ids and the inline `robots-blocks-all` finding are here too, so one
+ *  four `devtools.ts` ids and the inline `robots-blocks-all` finding are here too, so one
  *  table covers every issue that can reach a report. Ids and categories never change once
  *  shipped — the trend/compare views key off them. */
 export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSeverity }[] = [
@@ -189,7 +189,7 @@ export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSev
   { id: "blocked-resources", category: "Crawlability", severity: "warn" },
   { id: "malformed-link", category: "Crawlability", severity: "warn" },
   { id: "long-link-url", category: "Crawlability", severity: "warn" },
-  { id: "underscore-url", category: "Crawlability", severity: "warn" },
+  { id: "underscore-url", category: "Crawlability", severity: "info" },
   { id: "too-many-params", category: "Crawlability", severity: "warn" },
   { id: "long-url", category: "Crawlability", severity: "info" },
   { id: "resource-as-link", category: "Crawlability", severity: "info" },
@@ -218,7 +218,7 @@ export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSev
   { id: "missing-meta", category: "On-Page SEO", severity: "warn" },
   { id: "duplicate-meta", category: "On-Page SEO", severity: "warn" },
   { id: "missing-h1", category: "On-Page SEO", severity: "warn" },
-  { id: "multiple-h1", category: "On-Page SEO", severity: "warn" },
+  { id: "multiple-h1", category: "On-Page SEO", severity: "info" },
   { id: "missing-canonical", category: "On-Page SEO", severity: "warn" },
   { id: "multiple-canonical", category: "On-Page SEO", severity: "warn" },
   { id: "image-no-alt", category: "On-Page SEO", severity: "warn" },
@@ -226,7 +226,7 @@ export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSev
   // ── Content ──
   { id: "thin-content", category: "Content", severity: "warn" },
   { id: "duplicate-content", category: "Content", severity: "warn" },
-  { id: "low-text-ratio", category: "Content", severity: "warn" },
+  { id: "low-text-ratio", category: "Content", severity: "info" },
   // ── Internal Linking ──
   { id: "orphan-page", category: "Internal Linking", severity: "warn" },
   { id: "internal-nofollow", category: "Internal Linking", severity: "warn" },
@@ -249,8 +249,20 @@ export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSev
   { id: "slow-response", category: "Performance", severity: "warn" },
   { id: "slow-lcp", category: "Core Web Vitals", severity: "warn" },
   { id: "layout-shift", category: "Core Web Vitals", severity: "warn" },
-  { id: "slow-interactivity", category: "Core Web Vitals", severity: "info" },
-  { id: "performance-check-failed", category: "Core Web Vitals", severity: "info" },
+  { id: "field-lcp", category: "Core Web Vitals", severity: "warn" },
+  { id: "field-inp", category: "Core Web Vitals", severity: "warn" },
+  { id: "field-cls", category: "Core Web Vitals", severity: "warn" },
+  { id: "slow-server", category: "Performance", severity: "warn" },
+  { id: "no-compression", category: "Performance", severity: "warn" },
+  // ── Found by the second round of requests and by the browser ──
+  { id: "broken-internal-link", category: "Internal Linking", severity: "warn" },
+  { id: "broken-external-link", category: "Internal Linking", severity: "info" },
+  { id: "broken-image", category: "Technical SEO", severity: "warn" },
+  { id: "failed-requests", category: "Technical SEO", severity: "warn" },
+  { id: "console-errors", category: "Technical SEO", severity: "info" },
+  { id: "no-https-redirect", category: "HTTPS", severity: "warn" },
+  { id: "missing-open-graph", category: "On-Page SEO", severity: "info" },
+  { id: "no-structured-data", category: "On-Page SEO", severity: "info" },
 ];
 // Severity above is the HOUSE scale (§7.4: score = 100 − 25·block − 5·warn, counted per KIND of
 // problem), not a transcription of Semrush's Error/Warning/Notice column — MASTER_PLAN §27
@@ -348,6 +360,10 @@ export type PageFacts = {
   /** Every <link rel=canonical href> on the page, in order. */
   canonicals: string[];
   imageWithoutAlt: boolean;
+  /** Every img src, for the broken-image check. */
+  images: string[];
+  hasOpenGraph: boolean;
+  hasStructuredData: boolean;
   /** An img/script/link on the page loads from http:// (judged against the page's own scheme later). */
   insecureResource: boolean;
   metaRefresh: boolean;
@@ -383,6 +399,9 @@ const EMPTY_FACTS: Omit<PageFacts, "page" | "readable"> = {
   firstH1: "",
   canonicals: [],
   imageWithoutAlt: false,
+  images: [],
+  hasOpenGraph: false,
+  hasStructuredData: false,
   insecureResource: false,
   metaRefresh: false,
   viewport: null,
@@ -460,7 +479,11 @@ export function extractPageFacts(page: AuditPage): PageFacts {
       .toArray()
       .map((el) => ($(el).attr("href") ?? "").trim())
       .filter(Boolean),
-    imageWithoutAlt: $("img").toArray().some((el) => !($(el).attr("alt") ?? "").trim()),
+    // alt="" is the correct way to mark a decorative image; only a MISSING attribute is a fault.
+    imageWithoutAlt: $("img").toArray().some((el) => $(el).attr("alt") === undefined),
+    images: $("img[src]").toArray().map((el) => ($(el).attr("src") ?? "").trim()).filter(Boolean),
+    hasOpenGraph: $('meta[property="og:title"]').length > 0 && $('meta[property="og:image"]').length > 0,
+    hasStructuredData: $('script[type="application/ld+json"], [itemscope]').length > 0,
     insecureResource: $('img[src^="http://"], script[src^="http://"], link[href^="http://"]').length > 0,
     metaRefresh: $("meta[http-equiv]").toArray().some((el) => /^refresh$/i.test(($(el).attr("http-equiv") ?? "").trim())),
     viewport: viewportEl.length ? viewportEl.attr("content") ?? "" : null,
@@ -525,7 +548,7 @@ export function extractFacts(pages: AuditPage[], releaseHtml = false): PageFacts
 export function auditSite(
   pages: AuditPage[],
   site: SiteContext,
-  /** Real Core Web Vitals from lib/audit/performance.ts, when a browser was available to
+  /** Real Core Web Vitals from lib/audit/devtools.ts, when a browser was available to
    *  measure them. Optional and last, so every existing caller/test (all network-free, all
    *  built from fixtures with no Chrome anywhere near them) keeps compiling unchanged. */
   performance?: { issues: AuditIssue[]; skippedReason: string | null }
@@ -676,7 +699,8 @@ export function auditFacts(
       ),
     );
   } else {
-    if (/^\s*disallow:\s*\/\s*$/im.test(site.robotsTxt) && /user-agent:\s*\*/i.test(site.robotsTxt)) {
+    // Judged by the rules that apply to EVERY crawler: a "Disallow: /" aimed at one named bot is not the whole site.
+    if (isBlocked("/", "*", groups!)) {
       issues.push(
         fileIssue(
           "robots-blocks-all",
@@ -896,7 +920,7 @@ export function auditFacts(
   issues.push(
     issue(
       "multiple-h1",
-      "warn",
+      "info",
       urlsWhere((f) => f.h1Count > 1),
       (n) => `${n} ${n === 1 ? "page has" : "pages have"} more than one main heading`,
       "Keep one H1 per page and make the rest H2s. Several H1s tell a crawler the page is about several things at once.",
@@ -950,6 +974,26 @@ export function auditFacts(
       urlsWhere((f) => f.canonicals.length > 1),
       (n) => `${n} ${n === 1 ? "page names" : "pages name"} more than one canonical address`,
       "Keep exactly one canonical link per page. Given two, Google ignores both — usually a theme and an SEO plugin each adding their own.",
+    ),
+  );
+
+  issues.push(
+    issue(
+      "missing-open-graph",
+      "info",
+      urlsWhere((f) => !f.hasOpenGraph),
+      (n) => `${n} ${n === 1 ? "page has" : "pages have"} no social preview (Open Graph title and image)`,
+      "Add og:title and og:image, so a link shared on WhatsApp or Facebook shows a picture and a headline.",
+    ),
+  );
+
+  issues.push(
+    issue(
+      "no-structured-data",
+      "info",
+      urlsWhere((f) => !f.hasStructuredData),
+      (n) => `${n} ${n === 1 ? "page has" : "pages have"} no structured data`,
+      "Add schema.org markup (Organization, LocalBusiness, Article or Product) with your SEO plugin. It is what makes rich results possible.",
     ),
   );
 
@@ -1103,7 +1147,7 @@ export function auditFacts(
   issues.push(
     issue(
       "underscore-url",
-      "warn",
+      "info",
       pages.filter((p) => urlOf(p.url)?.pathname.includes("_")).map((p) => p.url),
       (n) => `${n} ${n === 1 ? "URL uses" : "URLs use"} underscores instead of hyphens`,
       'Google reads "roof_repairs" as one word and "roof-repairs" as two. Use hyphens in new URLs; only rename an existing page if you also redirect the old address.',
@@ -1204,6 +1248,8 @@ export function auditFacts(
     if (f.anchors.length > MAX_LINKS_PER_PAGE) linkFlags.tooMany.push(page.url);
     const hit = { malformed: false, long: false, httpsToHttp: false, resource: false, internalNofollow: false, externalNofollow: false, generic: false, empty: false };
 
+    const external = { total: 0, nofollow: 0 };
+
     for (const a of f.anchors) {
       const href = a.href;
       if (!href || href.startsWith("#") || SKIP_SCHEME.test(href)) continue;
@@ -1230,10 +1276,13 @@ export function auditFacts(
         outLinks.get(fromKey)!.add(toKey);
         if (!inSources.has(toKey)) inSources.set(toKey, new Set());
         inSources.get(toKey)!.add(fromKey);
-      } else if (a.nofollow) {
-        hit.externalNofollow = true;
+      } else if (abs.host.toLowerCase() !== siteHost) {
+        external.total++;
+        if (a.nofollow) external.nofollow++;
       }
     }
+    // The finding says EVERY outgoing link, so it takes every one of them.
+    hit.externalNofollow = external.total > 0 && external.nofollow === external.total;
     for (const k of Object.keys(hit) as (keyof typeof hit)[]) if (hit[k]) linkFlags[k].push(page.url);
   }
 
@@ -1408,7 +1457,7 @@ export function auditFacts(
   issues.push(
     issue(
       "low-text-ratio",
-      "warn",
+      "info",
       urlsWhere((f) => f.page.bytes > 0 && f.textChars / f.page.bytes < MIN_TEXT_RATIO),
       (n) => `${n} ${n === 1 ? "page is" : "pages are"} less than ${Math.round(MIN_TEXT_RATIO * 100)}% text by size`,
       "The page is mostly markup and script, not words. Usually a page builder's output — worth showing your developer, and worth adding the text a reader actually came for.",
@@ -1495,7 +1544,7 @@ export function auditFacts(
   const blocks = found.filter((i) => i.severity === "block").length;
   const warns = found.filter((i) => i.severity === "warn").length;
 
-  // Performance issues arrive pre-built (performance.ts) rather than through `issue()`, so
+  // Performance issues arrive pre-built (devtools.ts) rather than through `issue()`, so
   // their pages are tallied here — otherwise a slow page would not count as a page with an
   // issue and would not lose any health.
   for (const i of performance?.issues ?? []) {
@@ -1601,7 +1650,7 @@ export function auditFacts(
     pagesChecked: pages.length,
     blocks,
     warns,
-    // One lookup, applied last, so the four performance.ts ids and the inline robots finding get
+    // One lookup, applied last, so the four devtools.ts ids and the inline robots finding get
     // their category from the same table as everything built through `issue()` above. "Other"
     // is a visible smell, not a silent default — checks.test.ts asserts no check ever lands there.
     issues: found.map((i) => ({ ...i, category: CHECK_CATEGORY[i.id] ?? "Other" })),

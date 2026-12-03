@@ -4,6 +4,7 @@ import express from "express";
 import cors from "cors";
 import { createServer } from "http";
 import { env } from "./env.js";
+import { agentRole, agentsFor } from "./lib/agentRole.js";
 import { AGENT_TYPES, enqueue, initQueues, type AgentType } from "./queues.js";
 import { boss } from "./db.js";
 import { initSocket } from "./socket.js";
@@ -137,7 +138,8 @@ async function main() {
   await initQueues(); // declares each agent's queue in Postgres before anything sends/works them
   // Close jobs_log rows a previous process left "running" — before the workers start, so a
   // retry pg-boss hands this process is never confused with the dead attempt's row.
-  await sweepOrphanedJobs().catch((e: any) => console.error("[jobsLog] orphan sweep threw:", e?.message));
+  const role = agentRole();
+  await sweepOrphanedJobs(new Date(), role === "all" ? undefined : agentsFor(role)).catch((e: any) => console.error("[jobsLog] orphan sweep threw:", e?.message));
 
   // The brain refuses to start on a contradictory registry — two agents claiming a phrase, a
   // cycle in the needs graph. That refusal is deliberate: those bugs otherwise surface as an
@@ -158,6 +160,18 @@ async function main() {
         `        ${brainStartupError}\n` +
         "        Everything already scheduled keeps running. See GET /version.\n",
     );
+  }
+
+  if (role === "audit") {
+    // The audit service takes jobs from the queue and answers /health. Nothing else runs here.
+    await startWorkers();
+    createServer(app).listen(env.PORT, () => console.log(`[agent-server] audit service on :${env.PORT}`));
+    process.on("SIGTERM", async () => {
+      await stopEvents();
+      await boss.stop();
+      process.exit(0);
+    });
+    return;
   }
 
   // Mr. WhatsApp's HTTP surface (pair / status / send / unpair). Mounted before listen so the

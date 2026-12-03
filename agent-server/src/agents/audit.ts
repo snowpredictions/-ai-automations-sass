@@ -2,47 +2,32 @@ import type { Job } from "pg-boss";
 import { Agent, type AgentContext, type AgentJobData } from "./base.js";
 import { auditFacts, extractFacts, summarizeAudit, topIssues, type AuditIssue, type AuditPage, type AuditResult } from "../lib/audit/checks.js";
 import { auditTarget, chooseUrls, fetchAllPages, fetchSiteContext, DEFAULT_PAGE_LIMIT } from "../lib/audit/fetchSite.js";
-import { runPerformanceAudit, issuesFromVitals, type PageVitals, type PerformanceRun } from "../lib/audit/performance.js";
+import { checkLinks, type LinkRun } from "../lib/audit/links.js";
+import { runBrowserAudit, issuesFromLab, type BrowserRun, type PageLab } from "../lib/audit/devtools.js";
+import { fetchFieldData, issuesFromField, type FieldData } from "../lib/audit/crux.js";
 import { aiSearchAccess } from "../lib/audit/robots.js";
 import { supabase } from "../supabase.js";
 
-/** §17.3's "top 10 pages" for the browser-based performance pass — the homepage plus a handful
- *  of others, never the whole site: each page costs 10-20s of real Chrome time, and the
- *  deterministic catalogue above already covers every page for everything a browser is not
- *  needed for. */
-const PERFORMANCE_PAGE_LIMIT = 10;
-/** Absolute ceiling on the loading-speed phase (performance.ts's own 5-minute budget + slack). */
-const PERF_PHASE_CEILING_MS = 7 * 60_000;
+/** How many pages get a real browser. The rules above cover every page; a browser visit costs
+ *  about half a minute, so it goes to the home page and the next pages in line. */
+const BROWSER_PAGE_LIMIT = 10;
+/** Absolute ceiling on the browser phase (devtools.ts's own 10-minute budget + slack). */
+const BROWSER_PHASE_CEILING_MS = 13 * 60_000;
 
 /** Mr. Audit — "is anything on my site broken or quietly costing me traffic?" (§7.4).
  *
- *  The one agent that looks at the site as a whole rather than at one page. Two of its findings
- *  cannot exist per-page at all — duplicate titles and orphan pages are relationships between
- *  pages — which is the reason it is not Mr. SEO in a loop.
+ *  THE SHAPE OF A RUN (the phase names are what the Audit page's progress bar reads, and they
+ *  only ever move forward):
+ *    target  → map     work out what to audit (sitemap, else the pages already crawled);
+ *    fetch             read every page over HTTP, one at a time;
+ *    links             ask whether the links and images on those pages lead anywhere,
+ *                      and FILE THE REPORT — everything after this only adds to it, so a
+ *                      browser that dies cannot take the crawl with it;
+ *    browser           Chrome DevTools MCP on a sample of pages (lib/audit/devtools.ts);
+ *    finish            real-visitor data from CrUX, then update the same row.
  *
- *  THE SHAPE OF A RUN
- *    1. work out what to audit: the sitemap if the site has one (it is the site's own statement
- *       of what matters), otherwise the pages we already crawled, otherwise the home page;
- *    2. fetch them one at a time, politely, reporting each one to the workspace (§24);
- *    3. run the deterministic catalogue (lib/audit/checks.ts) on every page fetched;
- *    4. run real Lighthouse (lib/audit/performance.ts) against a SAMPLE of them — real Chrome,
- *       so this step is capped at §17.3's "top 10 pages", not every page;
- *    5. write the whole report to `site_audits` with the previous score copied in, so a report
- *       renders identically in six months and the trend arrow needs no window function;
- *    6. return the top five issues in plain language — §7.4's exit criterion is "3 min me
- *       top-5 issues chat me", not a 40-row table nobody reads.
- *
- *  WHAT IT WILL NOT DO
- *   · It will not invent a performance score. Real Core Web Vitals come from step 4 (a real
- *     headless Chrome, `lighthouse`); if that browser cannot be launched on this deploy, the
- *     report says so in words (`skipped`) rather than deriving a plausible number from HTML
- *     size — the gap moved from "nobody built it" (2026-08-27) to "this specific deploy has no
- *     Chrome binary" (2026-08-28, see docs/MANUAL_STEPS.md), and both are told honestly.
- *   · It will not change anything. Every issue is a finding plus a fix; acting on one is a
- *     separate, human-approved decision.
- *   · It will not fail the run because the site is broken. An unreachable site IS the audit's
- *     answer, and it is reported as findings with a score, not as a job that crashed.
- */
+ *  It will not invent a number, will not change anything on the customer's site, and a broken
+ *  site is the audit's answer rather than a crashed job. */
 export class AuditAgent extends Agent {
   type = "audit";
 
@@ -77,110 +62,89 @@ export class AuditAgent extends Agent {
     ctx.onProgress({ phase: "fetch", label: `Checking ${urls.length} pages…`, done: 0, total: urls.length, at: new Date().toISOString() });
 
     const pages = await fetchAllPages(urls, (done, total, url) => {
-      // Every page, as it happens — this is what turns the workspace into a thing you watch
-      // rather than a spinner (§24.4b). The renderer keys off `kind: "page"`.
       ctx.data("page", { url, done, total });
-      ctx.progress(0.1 + 0.75 * (done / Math.max(1, total)), `Checked ${done} of ${total} pages`);
-      // …and into jobs_log (throttled by workers.ts), which is what the Audit page's own
-      // progress bar reads (2026-09-04) — `ctx.progress` above only reaches the live channel,
-      // and only for brain tasks; a manual audit is not one. `at` lets the reader tell a run
-      // that is still moving from one that has stopped writing.
+      ctx.progress(0.1 + 0.45 * (done / Math.max(1, total)), `Checked ${done} of ${total} pages`);
       ctx.onProgress({ phase: "fetch", label: `Checked ${done} of ${total} pages`, done, total, at: new Date().toISOString() });
     });
 
-    /* ── STAGE 1: file the report from the crawl alone, BEFORE the browser phase ─────────────
-     *
-     * Railway killed this process out of memory three times on 2026-09-05, every time inside
-     * Lighthouse, and every time the 156-page crawl and its 40+ checks died with it — nothing
-     * was filed. So the deterministic report is written first (score, issues, pages, catalogue;
-     * `performancePending: true`, and a skipped line that says the speed check is still
-     * running). Stage 2 below measures speed and UPDATES this same row. If stage 2 never
-     * returns, the customer still has a complete audit minus one section, and the section says
-     * so — the report page reads `performancePending` and tells the truth about it. */
-    ctx.onProgress({ phase: "checks", label: "Looking for problems…", at: new Date().toISOString() });
-    ctx.progress(0.85, "Looking for problems");
+    // One DOM at a time, and each page's HTML is released as soon as its facts are taken
+    // (checks.ts's PageFacts says why: 156 DOMs at once was an out-of-memory kill).
+    const facts = extractFacts(pages, true);
+
+    ctx.onProgress({ phase: "links", label: "Checking links and images…", at: new Date().toISOString() });
+    ctx.progress(0.55, "Checking links and images");
+    const links = await checkLinks(facts, site, (done, total) => {
+      ctx.onProgress({ phase: "links", label: `Checked ${done} of ${total} links and images`, done, total, at: new Date().toISOString() });
+    }).catch((e: any): LinkRun => ({ checked: 0, found: 0, broken: [], issues: [], skipped: [`Links could not be checked: ${e?.message ?? "unknown error"}.`] }));
 
     const trigger: "manual" | "schedule" = d.source === "schedule" ? "schedule" : "manual";
     const previous = await previousScore(tenantId);
-    const aiSearch = aiSearchAccess(site.robotsTxt);
+    const meta = { startedAt, t0, limit, trigger, websiteUrl: target.origin, pages, links, aiSearch: aiSearchAccess(site.robotsTxt) };
 
-    // One DOM at a time, and each page's HTML is released as soon as its facts are taken
-    // (checks.ts's own header on PageFacts says why: 156 DOMs at once was the OOM). Both
-    // stages below read these same facts — nothing parses HTML twice.
-    const facts = extractFacts(pages, true);
-    const stage1 = auditFacts(facts, site, {
-      issues: [],
-      skippedReason: "Loading speed (Core Web Vitals) is being measured now — this report updates itself when that finishes.",
-    });
+    const evaluate = (extra: AuditIssue[], skipped: string[]) => {
+      const result = auditFacts(facts, site, { issues: [...links.issues, ...extra], skippedReason: null });
+      result.skipped.push(...links.skipped, ...skipped);
+      return result;
+    };
+
+    /* ── STAGE 1: file the report before any browser starts ─────────────────────────────── */
+    const stage1 = evaluate([], ["Browser tests are running now — this report updates itself when they finish."]);
     for (const issue of stage1.issues) ctx.data("issue", issue);
     ctx.data("score", { score: stage1.score, blocks: stage1.blocks, warns: stage1.warns, pages: stage1.pagesChecked });
 
     const { data: saved, error: saveError } = await supabase
       .from("site_audits")
-      .insert(auditRow(tenantId, stage1, previous, [], true, { startedAt, t0, limit, trigger, websiteUrl: target.origin, pages, aiSearch }))
+      .insert(auditRow(tenantId, stage1, previous, null, null, meta))
       .select("id")
       .single();
     if (saveError) {
-      // The audit is real whether or not it was filed. Losing the report is worth a loud log
-      // and a note to the user; it is not worth throwing away three minutes of measurement.
       console.error("[audit] could not save the report:", saveError.message);
       ctx.log(`The audit ran but the report could not be saved: ${saveError.message}`, "error");
     } else {
-      ctx.log(`Report filed (score ${stage1.score}/100, ${stage1.pagesChecked} pages) — now measuring loading speed.`);
+      ctx.log(`Report filed (score ${stage1.score}/100, ${stage1.pagesChecked} pages) — now testing in a real browser.`);
     }
 
-    /* ── STAGE 2: real Chrome, on a sample, updating the row above ───────────────────────── */
+    /* ── STAGE 2: real browser on a sample, real visitors from CrUX ─────────────────────── */
+    const readable = facts.filter((f) => f.readable).map((f) => f.page.url);
+    const sample = [...new Set([target.origin + "/", ...readable])].slice(0, BROWSER_PAGE_LIMIT);
+    ctx.onProgress({ phase: "browser", label: `Testing ${sample.length} pages in a real browser…`, done: 0, total: sample.length, at: new Date().toISOString() });
+    ctx.progress(0.65, "Testing in a real browser");
 
-    // Homepage first (always in the sample), then whichever other pages were already fetched —
-    // not necessarily "latest articles" (nothing here knows publish dates), but the same "the
-    // pages that matter most" bias fetchAllPages/chooseUrls already applied upstream.
-    const perfUrls = [target.origin, ...urls.filter((u) => u !== target.origin)].slice(0, PERFORMANCE_PAGE_LIMIT);
-    ctx.onProgress({ phase: "perf", label: `Measuring loading speed on ${perfUrls.length} pages…`, done: 0, total: perfUrls.length, at: new Date().toISOString() });
-    ctx.progress(0.9, "Measuring loading speed");
-
-    // performance.ts has its own per-page and whole-run ceilings; this outer one is the last
-    // line — if even those fail to return, the audit still files its report without a speed
-    // section rather than sitting here until pg-boss expires it (which is exactly what every
-    // audit did on 2026-09-04).
-    const perfGuard = new Promise<PerformanceRun>((resolve) =>
-      setTimeout(() => resolve({ ran: false, skippedReason: "Loading speed could not be measured this run — the browser stopped answering and the audit went on without it.", pages: [] }), PERF_PHASE_CEILING_MS),
-    );
-    const perf: PerformanceRun = await Promise.race([
-      runPerformanceAudit(perfUrls, (done, total, url) => {
-        ctx.data("page", { url, done, total, phase: "perf" });
-        ctx.onProgress({ phase: "perf", label: `Measured loading speed on ${done} of ${total} pages`, done, total, at: new Date().toISOString() });
-      }).catch((e: any) => ({
-        ran: false,
-        skippedReason: `Loading speed check crashed rather than measuring anything: ${e?.message ?? "unknown error"}.`,
-        pages: [],
-      })),
-      perfGuard,
+    const stopped = (skippedReason: string): BrowserRun => ({ ran: false, skippedReason, pages: [] });
+    let guard: NodeJS.Timeout | undefined;
+    const browser = await Promise.race([
+      runBrowserAudit(sample, (done, total, url) => {
+        ctx.data("page", { url, done, total, phase: "browser" });
+        ctx.progress(0.65 + 0.3 * (done / total), `Tested ${done} of ${total} pages in the browser`);
+        ctx.onProgress({ phase: "browser", label: `Tested ${done} of ${total} pages in the browser`, done, total, at: new Date().toISOString() });
+      }).catch((e: any) => stopped(`The browser tests failed: ${e?.message ?? "unknown error"}.`)),
+      new Promise<BrowserRun>((resolve) => {
+        guard = setTimeout(() => resolve(stopped("The browser stopped answering and the audit went on without it.")), BROWSER_PHASE_CEILING_MS);
+      }),
     ]);
-    if (perf.ran) ctx.log(`Measured loading speed on ${perf.pages.filter((p) => p.ok).length} of ${perf.pages.length} page(s).`);
-    else if (perf.skippedReason) ctx.log(perf.skippedReason, "warn");
+    clearTimeout(guard);
+    if (browser.skippedReason) ctx.log(browser.skippedReason, "warn");
 
-    ctx.onProgress({ phase: "checks", label: "Adding loading speed to the report…", at: new Date().toISOString() });
-    ctx.progress(0.97, "Adding loading speed to the report");
+    ctx.onProgress({ phase: "finish", label: "Adding real-visitor data and finishing…", at: new Date().toISOString() });
+    ctx.progress(0.97, "Finishing the report");
+    const field = await fetchFieldData(target.origin);
 
-    // Same catalogue, now with the real vitals folded in — the score can only move by the
-    // performance issues (slow-lcp / layout-shift / slow-interactivity), never by anything
-    // that changed underneath: the pages are the same objects stage 1 judged.
-    const result = auditFacts(facts, site, {
-      issues: issuesFromVitals(perf.pages),
-      skippedReason: perf.ran ? null : perf.skippedReason,
-    });
+    const unmeasured = browser.pages.filter((p) => !p.ok).length;
+    const result = evaluate(
+      [...issuesFromLab(browser.pages.filter((p) => p.ok)), ...issuesFromField(target.origin, field)],
+      browser.skippedReason ? [browser.skippedReason] : unmeasured ? [`${unmeasured} of ${browser.pages.length} sampled pages could not be tested in the browser.`] : [],
+    );
     for (const issue of result.issues) if (!stage1.issues.some((i) => i.id === issue.id)) ctx.data("issue", issue);
     ctx.data("score", { score: result.score, blocks: result.blocks, warns: result.warns, pages: result.pagesChecked });
     const summary = summarizeAudit(result, previous);
 
     if (saved?.id) {
-      const { error: updateError } = await supabase
-        .from("site_audits")
-        .update(auditRow(tenantId, result, previous, perf.pages, false, { startedAt, t0, limit, trigger, websiteUrl: target.origin, pages, aiSearch }))
-        .eq("id", saved.id);
+      const { error: updateError } = await supabase.from("site_audits").update(auditRow(tenantId, result, previous, browser, field, meta)).eq("id", saved.id);
       if (updateError) {
-        console.error("[audit] report filed but the loading-speed update failed:", updateError.message);
-        ctx.log(`The report is filed, but the loading-speed section could not be added: ${updateError.message}`, "error");
+        console.error("[audit] report filed but the browser update failed:", updateError.message);
+        ctx.log(`The report is filed, but the browser results could not be added: ${updateError.message}`, "error");
+      } else {
+        await saveScreenshots(tenantId, saved.id, browser.pages);
       }
     }
 
@@ -194,8 +158,7 @@ export class AuditAgent extends Agent {
       pagesChecked: result.pagesChecked,
       blocks: result.blocks,
       warns: result.warns,
-      // §7.4's "top-5 issues plain language me" — the whole list is in the report; this is what
-      // goes in the chat card.
+      // §7.4's "top-5 issues plain language me" — the whole list is in the report.
       issues: topIssues(result).map(short),
       allIssues: result.issues.length,
       skipped: result.skipped,
@@ -204,15 +167,31 @@ export class AuditAgent extends Agent {
   }
 }
 
-/** The site_audits row, built the same way for stage 1 (insert, no vitals yet) and stage 2
- *  (update, vitals in) — one function so the two can never drift in shape. */
+/** Screenshots live apart from the report row, so reading a report never drags images with it.
+ *  Missing migration 045 costs the pictures, nothing else. */
+async function saveScreenshots(tenantId: string, auditId: string, pages: PageLab[]) {
+  const rows = pages.filter((p) => p.screenshot).map((p) => ({ audit_id: auditId, tenant_id: tenantId, url: p.url, jpeg_base64: p.screenshot }));
+  if (!rows.length) return;
+  const { error } = await supabase.from("site_audit_shots").insert(rows);
+  if (error) {
+    console.warn("[audit] screenshots not saved (is migration 045 applied?):", error.message);
+    return;
+  }
+  // Pictures are only worth keeping for recent reports.
+  const { data: recent } = await supabase.from("site_audits").select("id").eq("tenant_id", tenantId).order("created_at", { ascending: false }).limit(3);
+  const keep = (recent ?? []).map((r: any) => r.id);
+  if (keep.length) await supabase.from("site_audit_shots").delete().eq("tenant_id", tenantId).not("audit_id", "in", `(${keep.join(",")})`);
+}
+
+/** The site_audits row, built the same way for stage 1 (browser null = still running) and
+ *  stage 2, so the two can never drift in shape. */
 function auditRow(
   tenantId: string,
   result: AuditResult,
   previous: number | null,
-  performance: PageVitals[],
-  performancePending: boolean,
-  meta: { startedAt: string; t0: number; limit: number; trigger: "manual" | "schedule"; websiteUrl: string; pages: AuditPage[]; aiSearch: ReturnType<typeof aiSearchAccess> },
+  browser: BrowserRun | null,
+  field: FieldData | null,
+  meta: { startedAt: string; t0: number; limit: number; trigger: "manual" | "schedule"; websiteUrl: string; pages: AuditPage[]; links: LinkRun; aiSearch: ReturnType<typeof aiSearchAccess> },
 ) {
   // A light per-page summary — status, redirect, response time, and (2026-09-05) which of the
   // report's OWN two exact sets a page falls in (`result.pagesWithIssues`/`blockedPages` —
@@ -262,13 +241,14 @@ function auditRow(
       // The real domain, for the report page's own big heading.
       websiteUrl: meta.websiteUrl,
       pages: pageSummary,
-      // Per-page LCP/CLS/TBT — the derived issues are in `issues` above; this is the raw
-      // numbers behind them. Empty in stage 1.
-      performance,
-      // True between stage 1 and stage 2. A row that still says true long after
-      // `started_at` is a run whose browser phase never came back (OOM, restart) — the report
-      // page says exactly that instead of "0 of 0 pages measured".
-      performancePending,
+      engine: 2,
+      // Browser results per sampled page, minus the screenshots (those have their own table).
+      lab: (browser?.pages ?? []).map(({ screenshot, ...p }) => ({ ...p, hasShot: !!screenshot })),
+      // True between stage 1 and stage 2. A row still saying so long after `started_at` is a run
+      // whose browser phase never came back, and the report page says exactly that.
+      labPending: browser === null,
+      field,
+      links: { checked: meta.links.checked, found: meta.links.found, broken: meta.links.broken.slice(0, 200) },
       // Real, named-bot robots.txt evaluation — null only when robots.txt could not be read.
       aiSearch: meta.aiSearch,
       // Every check this run COULD have made, with its category — the exact denominator the
