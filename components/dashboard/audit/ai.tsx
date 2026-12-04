@@ -2,11 +2,19 @@
 import { useState } from "react";
 import { useStore } from "@/lib/store";
 import { FIELD_NAME, sameUrl, shortUrl, splitIgnored, type PageSuggestion, type Report, type TextField } from "@/lib/audit-view";
-import { Box, SEVERITY } from "./ui";
-import { BeforeAfter, plural, type Open } from "./issues";
+import { Box, Copy } from "./ui";
+import { plural, type Open } from "./issues";
 
 const FIELDS: TextField[] = ["title", "description", "h1"];
-const pageName = (url: string) => (shortUrl(url) === "/" ? "Home page" : shortUrl(url));
+
+/** "/benefits-of-iso-certification/" reads as "Benefits of iso certification". */
+function pageName(url: string): string {
+  const path = shortUrl(url);
+  if (path === "/") return "Home";
+  const last = path.split("?")[0].split("/").filter(Boolean).pop() ?? path;
+  const words = last.replace(/\.[a-z0-9]+$/i, "").replace(/[-_]+/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
 
 function waiting(r: Report): string | null {
   if (r.suggestions?.status === "ok") return null;
@@ -15,60 +23,66 @@ function waiting(r: Report): string | null {
   return "This report has no AI suggestions yet. Run a new audit to get them.";
 }
 
-/** Problems found on one page, then the AI's fix for its wording. */
-function PageCoach({ r, s, ignored, open }: { r: Report; s: PageSuggestion; ignored: string[]; open: Open }) {
+/** One page: the new wording, one line each. The old wording and the extra ideas stay folded
+ *  away until somebody asks for them. */
+function PageFixes({ r, s, ignored, open, printing }: { r: Report; s: PageSuggestion; ignored: string[]; open: Open; printing?: boolean }) {
+  const [more, setMore] = useState(false);
+  const shown = more || !!printing;
   const problems = splitIgnored(r.issues, ignored).open.filter((i) => i.severity !== "info" && i.pages.some((u) => sameUrl(u, s.url)));
   const changed = FIELDS.filter((f) => s.next[f]);
   return (
-    <div className="sa-pad" style={{ display: "grid", gap: 12 }}>
-      <div className="sa-row" style={{ justifyContent: "space-between" }}>
-        <b className="sa-url">{pageName(s.url)}</b>
-        <button className="sa-link sa-noprint" onClick={() => open.page(s.url)}>Page details</button>
+    <div>
+      {changed.map((f) => (
+        <div key={f} className="sa-sug">
+          <div className="sa-sug-label">{FIELD_NAME[f]}</div>
+          <div className="sa-sug-text">
+            {s.next[f]}
+            {shown && <div className="sa-mut sa-sm">Now: {s.now[f] || "nothing there"}</div>}
+          </div>
+          <Copy text={s.next[f]!} />
+        </div>
+      ))}
+      {shown && s.add.length > 0 && (
+        <div className="sa-sug">
+          <div className="sa-sug-label">Add to page</div>
+          <ul className="sa-sug-text">{s.add.map((a) => <li key={a}>{a}</li>)}</ul>
+        </div>
+      )}
+      <div className="sa-sug-foot sa-noprint">
+        <button className="sa-link" aria-expanded={shown} onClick={() => setMore((v) => !v)}>{more ? "Show less" : "Show current text and more ideas"}</button>
+        <button className="sa-link" onClick={() => open.page(s.url)}>{problems.length ? `${plural(problems.length, "problem")} on this page` : "Page details"}</button>
       </div>
-      {problems.length > 0 && (
-        <div>
-          <div className="sa-mut sa-sm">Problems found on this page</div>
-          {problems.slice(0, 4).map((i) => <div key={i.id}><span className={`sa-sq ${SEVERITY[i.severity].cls}`} />{i.what}<div className="sa-mut sa-sm" style={{ paddingLeft: 15 }}>Fix: {i.fix}</div></div>)}
-          {problems.length > 4 && <button className="sa-link sa-sm" onClick={() => open.page(s.url)}>{plural(problems.length - 4, "more problem")}</button>}
-        </div>
-      )}
-      {s.why && <div>{s.why}</div>}
-      {(s.next.title || s.next.description) && (
-        <div className="sa-google">
-          <div className="sa-mut sa-sm">How it could look in Google · {s.url}</div>
-          <b>{s.next.title ?? s.now.title}</b>
-          <div className="sa-sm">{s.next.description ?? s.now.description}</div>
-        </div>
-      )}
-      {changed.map((f) => <div key={f}><div className="sa-mut sa-sm">{FIELD_NAME[f]}</div><BeforeAfter now={s.now[f]} next={s.next[f]!} /></div>)}
-      {s.add.length > 0 && <div><div className="sa-mut sa-sm">Add to this page</div><ul style={{ margin: "2px 0 0", paddingLeft: 18, listStyle: "disc" }}>{s.add.map((a) => <li key={a}>{a}</li>)}</ul></div>}
     </div>
   );
 }
 
-const NOTE = "Written by AI from what your pages say. Check each one before you use it; nothing on your site is changed for you.";
-
-/** On the Overview: one page at a time, problem and fix together. */
-export function AiPanel({ r, ignored, open }: { r: Report; ignored: string[]; open: Open }) {
-  const wait = waiting(r);
+function PagePicker({ r, ignored, open }: { r: Report; ignored: string[]; open: Open }) {
   const pages = r.suggestions?.pages ?? [];
   const [pick, setPick] = useState(0);
   const s = pages[Math.min(pick, pages.length - 1)];
+  if (!s) return <div className="sa-pad sa-mut">No page needed new wording this time.</div>;
   return (
-    <Box title="AI suggestions: problem and fix" note={NOTE} action={!wait && <button className="sa-link sa-noprint" onClick={() => open.tab("ai")}>All suggestions and article ideas</button>}>
-      {wait ? <div className="sa-pad sa-mut">{wait}</div> : !s ? <div className="sa-pad sa-mut">No page needed new wording this time.</div> : (
-        <>
-          <div className="sa-pad sa-row sa-noprint" style={{ paddingBottom: 0 }}>
-            {pages.slice(0, 4).map((p, n) => <button key={p.url} className={`sa-btn ${p === s ? "pri" : ""}`} aria-pressed={p === s} onClick={() => setPick(n)}>{pageName(p.url).slice(0, 34)}</button>)}
-          </div>
-          <PageCoach r={r} s={s} ignored={ignored} open={open} />
-        </>
-      )}
+    <>
+      <div className="sa-picks sa-noprint" role="tablist" aria-label="Page">
+        {pages.map((p, n) => <button key={p.url} role="tab" aria-selected={p === s} title={p.url} className={`sa-pick ${p === s ? "on" : ""}`} onClick={() => setPick(n)}>{pageName(p.url)}</button>)}
+      </div>
+      <PageFixes key={s.url} r={r} s={s} ignored={ignored} open={open} />
+    </>
+  );
+}
+
+const NOTE = "Written by AI. Read before you use it.";
+
+export function AiPanel({ r, ignored, open }: { r: Report; ignored: string[]; open: Open }) {
+  const wait = waiting(r);
+  return (
+    <Box title="AI suggestions" note={NOTE} action={!wait && <button className="sa-link sa-noprint" onClick={() => open.tab("ai")}>Article ideas</button>}>
+      {wait ? <div className="sa-pad sa-mut">{wait}</div> : <PagePicker r={r} ignored={ignored} open={open} />}
     </Box>
   );
 }
 
-export function AiTab({ r, ignored, open }: { r: Report; ignored: string[]; open: Open }) {
+export function AiTab({ r, ignored, open, printing }: { r: Report; ignored: string[]; open: Open; printing?: boolean }) {
   const { toast } = useStore();
   const [sent, setSent] = useState<Record<string, "busy" | "done">>({});
   const wait = waiting(r);
@@ -84,23 +98,26 @@ export function AiTab({ r, ignored, open }: { r: Report; ignored: string[]; open
   if (wait || !s) return <Box title="AI suggestions"><div className="sa-pad sa-mut">{wait}</div></Box>;
   return (
     <>
-      <div className="sa-mut sa-sm">{NOTE}</div>
+      <Box title="New wording for your pages" note={NOTE}>
+        {printing
+          ? s.pages.map((p) => <div key={p.url}><div className="sa-pad sa-url"><b>{p.url}</b></div><PageFixes r={r} s={p} ignored={ignored} open={open} printing /></div>)
+          : <PagePicker r={r} ignored={ignored} open={open} />}
+      </Box>
+      {s.searches.length > 0 && (
+        <Box title="What people searched on Google">
+          <div className="sa-pad sa-row">{s.searches.slice(0, 12).map((q) => <span key={q.query} className="sa-pick" style={{ cursor: "default" }} title={`Shown ${q.impressions.toLocaleString()} times`}>{q.query}</span>)}</div>
+        </Box>
+      )}
       {s.articles.length > 0 && (
-        <Box title="Articles worth writing" note="Mr. Writer researches the topic, writes a draft and sends it to you for approval.">
+        <Box title="Article ideas" note="The draft waits for your approval.">
           {s.articles.map((a) => (
-            <div key={a.title} className="sa-pad sa-row" style={{ justifyContent: "space-between", borderTop: "1px solid var(--lx-border)", flexWrap: "wrap" }}>
-              <div style={{ minWidth: 0, flex: "1 1 280px" }}><b>{a.title}</b><div className="sa-mut sa-sm">{a.why}</div></div>
-              <button className="sa-btn sa-noprint" disabled={!!sent[a.title]} onClick={() => write(a.title)}>{sent[a.title] === "done" ? "Started" : sent[a.title] ? "Starting" : "Write this article"}</button>
+            <div key={a.title} className="sa-idea">
+              <span title={a.why}>{a.title}</span>
+              <button className="sa-more sa-noprint" disabled={!!sent[a.title]} onClick={() => write(a.title)}>{sent[a.title] === "done" ? "Started" : sent[a.title] ? "Starting" : "Write"}</button>
             </div>
           ))}
         </Box>
       )}
-      {s.searches.length > 0 && (
-        <Box title="What people searched on Google" note="From your Search Console. The AI was shown these.">
-          <div className="sa-pad sa-row">{s.searches.map((q) => <span key={q.query} className="sa-btn" style={{ cursor: "default" }}>{q.query} <span className="sa-mut">{q.impressions.toLocaleString()}</span></span>)}</div>
-        </Box>
-      )}
-      {s.pages.map((p) => <section key={p.url} className="sa-box"><PageCoach r={r} s={p} ignored={ignored} open={open} /></section>)}
     </>
   );
 }

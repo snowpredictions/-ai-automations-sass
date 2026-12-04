@@ -188,6 +188,7 @@ export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSev
   { id: "no-sitemap", category: "Crawlability", severity: "warn" },
   { id: "sitemap-format-error", category: "Crawlability", severity: "warn" },
   { id: "sitemap-bad-page", category: "Crawlability", severity: "warn" },
+  { id: "sitemap-wrong-host", category: "Crawlability", severity: "warn" },
   { id: "malformed-sitemap-url", category: "Crawlability", severity: "warn" },
   { id: "sitemap-too-large", category: "Crawlability", severity: "warn" },
   { id: "sitemap-not-in-robots", category: "Crawlability", severity: "warn" },
@@ -226,6 +227,7 @@ export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSev
   { id: "multiple-h1", category: "On-Page SEO", severity: "info" },
   { id: "missing-canonical", category: "On-Page SEO", severity: "warn" },
   { id: "multiple-canonical", category: "On-Page SEO", severity: "warn" },
+  { id: "canonical-wrong-host", category: "On-Page SEO", severity: "warn" },
   { id: "image-no-alt", category: "On-Page SEO", severity: "warn" },
   { id: "invalid-structured-data", category: "On-Page SEO", severity: "warn" },
   // ── Content ──
@@ -234,6 +236,7 @@ export const CHECK_CATALOGUE: { id: string; category: string; severity: AuditSev
   { id: "low-text-ratio", category: "Content", severity: "info" },
   // ── Internal Linking ──
   { id: "orphan-page", category: "Internal Linking", severity: "warn" },
+  { id: "links-wrong-host", category: "Internal Linking", severity: "warn" },
   { id: "internal-nofollow", category: "Internal Linking", severity: "warn" },
   { id: "too-many-links", category: "Internal Linking", severity: "warn" },
   { id: "one-incoming-link", category: "Internal Linking", severity: "info" },

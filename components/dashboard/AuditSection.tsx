@@ -170,7 +170,7 @@ export default function AuditSection() {
           {show("pages") && <Pages r={r} open={open} printing={printing} />}
           {show("speed") && <Speed r={r} open={open} />}
           {show("stats") && <Statistics r={r} />}
-          {show("ai") && <AiTab r={r} ignored={data.ignored} open={open} />}
+          {show("ai") && <AiTab r={r} ignored={data.ignored} open={open} printing={printing} />}
           {show("search") && <Search />}
           {show("compare") && <Compare r={r} history={data.history} />}
           {show("progress") && <ProgressTab r={r} history={data.history} />}

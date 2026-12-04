@@ -2,7 +2,7 @@
 import { pageState, PAGE_STATES, scoreWord, splitIgnored, type HistoryRow, type Report } from "@/lib/audit-view";
 import { Box, Gauge, Ring, Spark, tone } from "./ui";
 import { AiPanel } from "./ai";
-import { IssueList, type Ignoring, type Open } from "./issues";
+import { IssueList, plural, type Ignoring, type Open } from "./issues";
 
 const STATE_TONE = { Healthy: "sa-good", Broken: "sa-bad", "Has issues": "sa-mid", Redirects: "sa-acc", Blocked: "sa-none" } as const;
 
@@ -23,8 +23,23 @@ export default function Overview({ r, history, open, ignoring, openArea, printin
   // No real-visitor data means Core Web Vitals was not checked in the field; no browser run, none at all.
   const themes = r.thematic.filter((t) => t.category !== "Core Web Vitals" || r.lab.some((p) => p.ok) || r.field?.status === "ok");
 
+  // A ring near 100% beside "no issues" and beside "3 notes" are different things; say which.
+  const themeNote = (category: string) => {
+    const mine = issues.filter((i) => (i.category ?? "Other") === category);
+    const real = mine.filter((i) => i.severity !== "info");
+    const touched = Math.max(0, ...real.map((i) => i.count));
+    if (!mine.length) return <span className="sa-mut">Nothing found</span>;
+    return (
+      <>
+        <button className="sa-link" onClick={() => openArea(category)}>{real.length ? plural(real.length, "problem") : plural(mine.length, "note")}</button>
+        <span className="sa-mut sa-sm">{real.length ? `up to ${plural(touched, "page")}` : "nothing to fix"}</span>
+      </>
+    );
+  };
+
   return (
     <>
+      <div className="sa-wide">
       <div className="sa-box sa-strip">
         <div>
           <h2>Site Health</h2>
@@ -58,10 +73,11 @@ export default function Overview({ r, history, open, ignoring, openArea, printin
         </div>
       </div>
 
+      </div>
+
       {diff != null && diff <= -5 && <div className="sa-note err" role="alert">Site health fell {Math.abs(diff)} points since the last audit. <button className="sa-link" onClick={() => open.tab("compare")}>See what changed</button></div>}
 
-      <div className="sa-cols">
-        <div className="sa-col">
+      <div className="sa-counts">
           {([["errors", "Errors", "sa-bad"], ["warnings", "Warnings", "sa-mid"], ["notices", "Notices", "sa-acc"]] as const).map(([key, label, cls]) => (
             <section key={key} className="sa-box sa-pad">
               <h2>{label}</h2>
@@ -69,11 +85,11 @@ export default function Overview({ r, history, open, ignoring, openArea, printin
               <Spark values={trend(key)} cls={cls} label={label} />
             </section>
           ))}
-        </div>
-        <Box title="Top issues and how to fix them" note="Most serious first. The number is how many pages each one touches." action={<button className="sa-link sa-noprint" onClick={() => open.tab("issues")}>View all issues ({issues.length})</button>}>
-          {top.length ? <IssueList r={r} issues={top} open={open} ignoring={ignoring} printing={printing} openFirst /> : <div className="sa-pad">No errors or warnings are open.</div>}
-        </Box>
       </div>
+
+        <Box title="Top issues and how to fix them" note="Most serious first. The number is how many pages each one touches." action={<button className="sa-link sa-noprint" onClick={() => open.tab("issues")}>View all issues ({issues.length})</button>}>
+          {top.length ? <IssueList r={r} issues={top} open={open} ignoring={ignoring} printing={printing} /> : <div className="sa-pad">No errors or warnings are open.</div>}
+        </Box>
 
       {!printing && <AiPanel r={r} ignored={ignoring.ignored} open={open} />}
 
@@ -85,7 +101,7 @@ export default function Overview({ r, history, open, ignoring, openArea, printin
               <section key={t.category} className="sa-box sa-pad">
                 <h2>{t.category}</h2>
                 <Ring value={t.health} label={t.category} />
-                {t.issues ? <button className="sa-link" onClick={() => openArea(t.category)}>{t.issues} issue {t.issues === 1 ? "type" : "types"}</button> : <span className="sa-mut">No issues</span>}
+                {themeNote(t.category)}
               </section>
             ))}
           </div>

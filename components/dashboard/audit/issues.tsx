@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import { aiFixesFor, FIELD_NAME, shortUrl, splitIgnored, whyItMatters, type Issue, type Report, type Severity } from "@/lib/audit-view";
-import { Box, Copy, SEVERITY } from "./ui";
+import { Box, Copy, SEVERITY, UrlList } from "./ui";
 
 export type TabId = "overview" | "issues" | "pages" | "speed" | "stats" | "ai" | "search" | "compare" | "progress";
 export type Open = { page: (url: string) => void; tab: (t: TabId) => void };
@@ -21,8 +21,8 @@ export function BeforeAfter({ now, next }: { now: string; next: string }) {
 
 /** One finding. "Why and how to fix" opens in place: the reason, the fix, the AI's own text
  *  where the finding is about wording, and the pages it is on. */
-function IssueRow({ r, issue: i, open, ignoring, printing, startOpen }: { r: Report; issue: Issue; open: Open; ignoring: Ignoring; printing?: boolean; startOpen?: boolean }) {
-  const [shown, setShown] = useState(!!startOpen);
+function IssueRow({ r, issue: i, open, ignoring, printing }: { r: Report; issue: Issue; open: Open; ignoring: Ignoring; printing?: boolean }) {
+  const [shown, setShown] = useState(false);
   const expanded = shown || !!printing;
   const kind = i.id === "broken-internal-link" ? "internal" : i.id === "broken-external-link" ? "external" : i.id === "broken-image" ? "image" : null;
   const broken = kind ? r.links?.broken.filter((b) => b.kind === kind) ?? [] : [];
@@ -31,9 +31,15 @@ function IssueRow({ r, issue: i, open, ignoring, printing, startOpen }: { r: Rep
   return (
     <div className="sa-iss">
       <span className={`sa-ic ${SEVERITY[i.severity].cls}`} title={SEVERITY[i.severity].label} role="img" aria-label={SEVERITY[i.severity].label}>{ICON[i.severity]}</span>
-      <span>{i.what} <span className="sa-mut sa-sm">· {i.category ?? "Other"}</span></span>
-      <span className="c sa-mut" style={{ textAlign: "right" }}>{plural(i.count, "page")}</span>
-      <button className="h sa-link sa-noprint" style={{ textAlign: "right" }} aria-expanded={expanded} onClick={() => setShown((v) => !v)}>{shown ? "Close" : "Why and how to fix"}</button>
+      <div style={{ minWidth: 0 }}>
+        <div className="sa-what">{i.what}</div>
+        <div className="sa-meta">
+          <span className={SEVERITY[i.severity].cls}><b>{SEVERITY[i.severity].label}</b></span>
+          <span className="sa-mut">{i.category ?? "Other"}</span>
+          <span className="sa-mut">{plural(i.count, "page")}</span>
+          <button className="sa-more sa-noprint" aria-expanded={expanded} onClick={() => setShown((v) => !v)}>{shown ? "Close" : "Why and how to fix"}</button>
+        </div>
+      </div>
       {expanded && (
         <div className="sa-fix">
           <div><b>Why it matters:</b> {whyItMatters(i.category)}</div>
@@ -46,7 +52,7 @@ function IssueRow({ r, issue: i, open, ignoring, printing, startOpen }: { r: Rep
           )}
           <div>
             <b>Where it happens</b>
-            <ul>{i.pages.slice(0, printing ? 20 : 8).map((u) => <li key={u}><button className="sa-link sa-url" onClick={() => open.page(u)}>{u}</button></li>)}</ul>
+            {printing ? <ul>{i.pages.slice(0, 20).map((u) => <li key={u} className="sa-url">{u}</li>)}</ul> : <UrlList urls={i.pages.slice(0, 8)} onPick={open.page} />}
             {i.count > Math.min(i.pages.length, printing ? 20 : 8) && <div className="sa-mut sa-sm">Showing {Math.min(i.pages.length, printing ? 20 : 8)} of {i.count}.</div>}
           </div>
           {ignoring.canIgnore && (
@@ -61,9 +67,9 @@ function IssueRow({ r, issue: i, open, ignoring, printing, startOpen }: { r: Rep
   );
 }
 
-export function IssueList(props: { r: Report; issues: Issue[]; open: Open; ignoring: Ignoring; printing?: boolean; openFirst?: boolean }) {
-  const { issues, openFirst, ...rest } = props;
-  return <div>{issues.map((i, n) => <IssueRow key={`${props.r.id}-${i.id}`} issue={i} startOpen={openFirst && n === 0} {...rest} />)}</div>;
+export function IssueList(props: { r: Report; issues: Issue[]; open: Open; ignoring: Ignoring; printing?: boolean }) {
+  const { issues, ...rest } = props;
+  return <div>{issues.map((i) => <IssueRow key={`${props.r.id}-${i.id}`} issue={i} {...rest} />)}</div>;
 }
 
 export function Issues({ r, open, ignoring, printing, area, setArea }: { r: Report; open: Open; ignoring: Ignoring; printing: boolean; area: string; setArea: (a: string) => void }) {

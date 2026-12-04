@@ -32,6 +32,7 @@
  *  the right answer is a refusal, not a sentence. Answering a question we CAN answer is a
  *  phrasing problem, and phrasing belongs to the model.
  */
+import { AUDIT_TOPICS, runProblem, shapeAudit, type AuditJobRow, type AuditPast, type AuditRow } from "./chat-audit";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { ChatTool } from "@/lib/chat-tools";
 import { callWhatsapp } from "@/lib/whatsapp-proxy";
@@ -120,14 +121,35 @@ const RAW_READ_TOOLS: ChatTool[] = [
     function: {
       name: LOOKUP_AUDIT,
       description:
-        "Look up the most recent SEO/health audit ALREADY STORED for the customer's website: the score, how it " +
-        "moved, how many pages were checked, and the list of problems found with their fixes. Call this when they " +
-        'ASK what is wrong — "site pe koi issue/error hai", "audit me kya nikla", "site ki health kaisi hai", ' +
-        '"seo score kya hai", "what is wrong with my site". ' +
+        "Look up the most recent website audit ALREADY STORED for the customer's website. It answers ANY question about " +
+        "that audit: site health score, errors and warnings with how to fix each, page speed (LCP, server time, layout " +
+        "shift, Google performance score, page weight), one particular page, suggested titles/descriptions/headings and " +
+        "article ideas, AI search readiness, progress over time, and whether the last audit run itself failed. Call it " +
+        'when they ASK — "site pe koi issue/error hai", "audit me kya nikla", "meri site slow kyun hai", "speed kaisi hai", ' +
+        '"home page pe kya masla hai", "pricing page ka title kya rakhun", "ye error kaise fix karun", "audit fail kyun hua", ' +
+        '"score pehle se behtar hua?", "why is my site slow", "what should I fix first". ' +
         'DO NOT call this when they are TELLING you to run a new audit ("site audit karo", "phir se audit chalao", ' +
         '"re-run the audit") — that is work, and the audit ACTION must be called instead. This tool only reads what ' +
         "is already saved; it starts nothing.",
-      parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+      parameters: {
+        type: "object",
+        properties: {
+          topic: {
+            type: "string",
+            enum: [...AUDIT_TOPICS],
+            description:
+              "What the question is about: 'overview' (general health, what to fix first), 'problems' (the full list, or ones matching `query`), " +
+              "'speed' (slow, loading, performance, Core Web Vitals), 'page' (one particular page, named in `query`), " +
+              "'writing' (what title/description/heading to write, article ideas), 'ai_search' (ChatGPT and other AI visibility), 'history' (better or worse than before). Default 'overview'.",
+          },
+          query: {
+            type: "string",
+            description: "For topic 'page': the page's address, path or 'home'. For 'problems': one or two English words to match, e.g. 'title', 'redirect', 'sitemap', 'https'. Omit otherwise.",
+          },
+        },
+        required: [],
+        additionalProperties: false,
+      },
     },
   },
   {
@@ -263,7 +285,6 @@ export type ReadResult = { ok: boolean; tool: string; data?: unknown; note?: str
 const CONTENT_TITLES = 8;
 const OUTREACH_MSG_SCAN = 200; // recent messages pulled to find who replied and what they said
 const OUTREACH_LIST = 10;      // most a single outreach answer lists by name
-const AUDIT_ISSUES = 12;
 const PAGE_HITS = 8;
 const INSIGHT_ROWS = 10;
 
@@ -277,7 +298,7 @@ export async function runReadTool(
   try {
     switch (name) {
       case LOOKUP_CONTENT: return await lookupContent(supabase, tenantId, String(args?.status ?? "all"));
-      case LOOKUP_AUDIT: return await lookupAudit(supabase, tenantId);
+      case LOOKUP_AUDIT: return await lookupAudit(supabase, tenantId, args);
       case LOOKUP_PAGES: return await lookupPages(supabase, tenantId, typeof args?.query === "string" ? args.query : "");
       case LOOKUP_ANALYTICS: return await lookupAnalytics(supabase, tenantId, String(args?.source ?? "all"));
       case LOOKUP_SCHEDULE: return await lookupSchedule(supabase, tenantId);
@@ -385,36 +406,30 @@ export function lookupContentShape(
   };
 }
 
-async function lookupAudit(supabase: SupabaseClient, tenantId: string): Promise<ReadResult> {
-  const { data, error } = await supabase
-    .from("site_audits")
-    .select("score, previous_score, pages_checked, blocks, warns, issues, created_at")
-    .eq("tenant_id", tenantId)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (error) throw new Error(error.message);
-  if (!data) return { ok: false, tool: LOOKUP_AUDIT, note: "This site has never been audited." };
-
-  const issues = Array.isArray(data.issues)
-    ? (data.issues as any[])
-        .map((i) => ({ problem: String(i?.what ?? "").trim(), fix: i?.fix ? String(i.fix).trim() : null }))
-        .filter((i) => i.problem)
-    : [];
-
+async function lookupAudit(supabase: SupabaseClient, tenantId: string, args: Record<string, unknown>): Promise<ReadResult> {
+  const [latest, job, history, ignores] = await Promise.all([
+    supabase.from("site_audits").select("score, previous_score, pages_checked, issues, run, created_at").eq("tenant_id", tenantId).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    supabase.from("jobs_log").select("status, created_at, detail").eq("tenant_id", tenantId).eq("agent", "audit").order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    supabase.from("site_audits").select("score, pages_checked, created_at, run->totals, run->scoreVersion").eq("tenant_id", tenantId).order("created_at", { ascending: false }).limit(8),
+    supabase.from("site_audit_ignores").select("check_id").eq("tenant_id", tenantId),
+  ]);
+  if (latest.error) throw new Error(latest.error.message);
+  const jobRow = (job.data ?? null) as AuditJobRow;
+  if (!latest.data) {
+    const failed = runProblem(jobRow, null);
+    return { ok: false, tool: LOOKUP_AUDIT, note: failed ? `No audit report is on file. ${failed.what_happened} How to fix: ${failed.how_to_fix}` : "This site has never been audited." };
+  }
   return {
     ok: true,
     tool: LOOKUP_AUDIT,
-    data: {
-      score_out_of_100: data.score ?? null,
-      previous_score: data.previous_score ?? null,
-      pages_checked: data.pages_checked ?? null,
-      serious_problems: data.blocks ?? 0,
-      warnings: data.warns ?? 0,
-      ran_at: data.created_at ?? null,
-      total_issues: issues.length,
-      issues: issues.slice(0, AUDIT_ISSUES),
-    },
+    data: shapeAudit({
+      row: latest.data as unknown as AuditRow,
+      job: jobRow,
+      history: (history.data ?? []) as unknown as AuditPast[],
+      ignored: (ignores.data ?? []).map((r: any) => String(r.check_id)),
+      topic: typeof args?.topic === "string" ? args.topic : undefined,
+      query: typeof args?.query === "string" ? args.query : undefined,
+    }),
   };
 }
 

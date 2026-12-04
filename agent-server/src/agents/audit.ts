@@ -6,6 +6,7 @@ import { checkLinks, type LinkRun } from "../lib/audit/links.js";
 import { runBrowserAudit, issuesFromLab, type BrowserRun, type PageLab } from "../lib/audit/devtools.js";
 import { fetchFieldData, issuesFromField, type FieldData } from "../lib/audit/crux.js";
 import { aiSearchAccess } from "../lib/audit/robots.js";
+import { adoptOrigin, rehost, resolveOrigin } from "../lib/audit/siteHost.js";
 import { aiSearchHealth, type AiHealth } from "../lib/audit/aiHealth.js";
 import { fetchPageSpeed, type Psi } from "../lib/audit/psi.js";
 import { pickPages, suggestImprovements, type Suggestions } from "../lib/audit/suggest.js";
@@ -58,11 +59,17 @@ export class AuditAgent extends Agent {
     ctx.onProgress({ phase: "map", label: "Reading robots.txt and your sitemap…" });
     ctx.progress(0.08, "Reading robots.txt and your sitemap");
 
-    const site = await fetchSiteContext(target.origin);
+    // The address on file may only be a doorway ("site.com" that sends everyone to "www.site.com").
+    // The audit works where the site really is.
+    const origin = await resolveOrigin(target.origin);
+    if (origin !== target.origin) ctx.log(`${target.origin} sends visitors to ${origin}, so that is what I am auditing.`);
+
+    const site = await fetchSiteContext(origin);
     ctx.log(site.sitemapUrls ? `Sitemap lists ${site.sitemapUrls.length} pages.` : "No sitemap found — auditing the pages we already know about.");
 
     const { data: crawledRows } = await supabase.from("site_pages").select("url").eq("tenant_id", tenantId).limit(limit * 2);
-    const urls = chooseUrls(target.origin, site.sitemapUrls, (crawledRows ?? []).map((r: any) => String(r.url)), limit);
+    const moved = (u: string) => rehost(u, origin) ?? u;
+    const urls = chooseUrls(origin, site.sitemapUrls?.map(moved) ?? null, (crawledRows ?? []).map((r: any) => moved(String(r.url))), limit);
 
     ctx.onProgress({ phase: "fetch", label: `Checking ${urls.length} pages…`, done: 0, total: urls.length, at: new Date().toISOString() });
 
@@ -75,6 +82,8 @@ export class AuditAgent extends Agent {
     // One DOM at a time, and each page's HTML is released as soon as its facts are taken
     // (checks.ts's PageFacts says why: 156 DOMs at once was an out-of-memory kill).
     const facts = extractFacts(pages, true);
+    // Before anything reads the links or the sitemap: other spellings of this site are this site.
+    const hostIssues = adoptOrigin(site, facts, origin);
 
     ctx.onProgress({ phase: "links", label: "Checking links and images…", at: new Date().toISOString() });
     ctx.progress(0.55, "Checking links and images");
@@ -85,10 +94,10 @@ export class AuditAgent extends Agent {
     const trigger: "manual" | "schedule" = d.source === "schedule" ? "schedule" : "manual";
     const previous = await previousScore(tenantId);
     const aiSearch = aiSearchAccess(site.robotsTxt);
-    const meta: Meta = { startedAt, t0, limit, trigger, websiteUrl: target.origin, pages, links, aiSearch, aiHealth: aiSearchHealth(facts, aiSearch), psi: null, suggestions: null };
+    const meta: Meta = { startedAt, t0, limit, trigger, websiteUrl: origin, pages, links, aiSearch, aiHealth: aiSearchHealth(facts, aiSearch), psi: null, suggestions: null };
 
     const evaluate = (extra: AuditIssue[], skipped: string[]) => {
-      const result = auditFacts(facts, site, { issues: [...links.issues, ...extra], skippedReason: null });
+      const result = auditFacts(facts, site, { issues: [...hostIssues, ...links.issues, ...extra], skippedReason: null });
       result.skipped.push(...links.skipped, ...skipped);
       return result;
     };
@@ -112,12 +121,12 @@ export class AuditAgent extends Agent {
 
     // Both wait on somebody else's server, so they run beside the browser rather than after it.
     // Neither can fail the audit: each answers with a sentence when it has nothing.
-    const suggesting = writeSuggestions(tenantId, pickPages(facts, stage1.issues, target.origin));
-    const scoring = fetchPageSpeed(target.origin + "/");
+    const suggesting = writeSuggestions(tenantId, pickPages(facts, stage1.issues, origin));
+    const scoring = fetchPageSpeed(origin + "/");
 
     /* ── STAGE 2: real browser on a sample, real visitors from CrUX ─────────────────────── */
     const readable = facts.filter((f) => f.readable).map((f) => f.page.url);
-    const sample = [...new Set([target.origin + "/", ...readable])].slice(0, BROWSER_PAGE_LIMIT);
+    const sample = [...new Set([origin + "/", ...readable])].slice(0, BROWSER_PAGE_LIMIT);
     ctx.onProgress({ phase: "browser", label: `Testing ${sample.length} pages in a real browser…`, done: 0, total: sample.length, at: new Date().toISOString() });
     ctx.progress(0.65, "Testing in a real browser");
 
@@ -138,13 +147,13 @@ export class AuditAgent extends Agent {
 
     ctx.onProgress({ phase: "finish", label: "Adding Google data and AI suggestions…", at: new Date().toISOString() });
     ctx.progress(0.97, "Finishing the report");
-    const [field, psi, suggestions] = await Promise.all([fetchFieldData(target.origin), scoring, suggesting]);
+    const [field, psi, suggestions] = await Promise.all([fetchFieldData(origin), scoring, suggesting]);
     meta.psi = psi;
     meta.suggestions = suggestions;
 
     const unmeasured = browser.pages.filter((p) => !p.ok).length;
     const result = evaluate(
-      [...issuesFromLab(browser.pages.filter((p) => p.ok)), ...issuesFromField(target.origin, field)],
+      [...issuesFromLab(browser.pages.filter((p) => p.ok)), ...issuesFromField(origin, field)],
       browser.skippedReason ? [browser.skippedReason] : unmeasured ? [`${unmeasured} of ${browser.pages.length} sampled pages could not be tested in the browser.`] : [],
     );
     for (const issue of result.issues) if (!stage1.issues.some((i) => i.id === issue.id)) ctx.data("issue", issue);
