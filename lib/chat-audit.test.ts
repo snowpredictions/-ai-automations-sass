@@ -55,3 +55,12 @@ test("words match addresses and check names whatever the punctuation", () => {
   assert.equal(findPage([{ url: U + "/catalogue/page-2.html" }, { url: U + "/catalogue/page-20.html" }], "catalogue page 2"), U + "/catalogue/page-2.html");
   assert.deepEqual(ask("problems", "not found").problems_most_serious_first.map((p: any) => p.problem), ["1 link is broken"]);
 });
+
+test("whatever part is asked for, the figures of the whole report travel with it", () => {
+  for (const topic of ["overview", "speed", "writing", "history"]) {
+    const b = ask(topic).report_in_brief;
+    assert.equal(b.every_problem_found.length, 2, topic);
+    assert.equal(b.pages_tested_in_browser[0].images_without_alt_text, "not measured");
+    assert.equal(b.lighthouse_scores_out_of_100, "not measured");
+  }
+});

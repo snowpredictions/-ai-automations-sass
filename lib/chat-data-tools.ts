@@ -124,7 +124,8 @@ const RAW_READ_TOOLS: ChatTool[] = [
         "Look up the most recent website audit ALREADY STORED for the customer's website. It answers ANY question about " +
         "that audit: site health score, errors and warnings with how to fix each, page speed (LCP, server time, layout " +
         "shift, Google performance score, page weight), one particular page, suggested titles/descriptions/headings and " +
-        "article ideas, AI search readiness, progress over time, and whether the last audit run itself failed. Call it " +
+        "article ideas, accessibility and other scores, images without alt text, JavaScript impact, console errors, broken links, sitemap/HTTPS problems, " +
+        "how many pages the audit checked, AI search readiness, progress over time, and whether the last audit run itself failed. Call it " +
         'when they ASK — "site pe koi issue/error hai", "audit me kya nikla", "meri site slow kyun hai", "speed kaisi hai", ' +
         '"home page pe kya masla hai", "pricing page ka title kya rakhun", "ye error kaise fix karun", "audit fail kyun hua", ' +
         '"score pehle se behtar hua?", "why is my site slow", "what should I fix first". ' +

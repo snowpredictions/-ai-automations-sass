@@ -98,6 +98,47 @@ function speedShort(run: any) {
 
 const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 
+/** The whole report in brief, sent with EVERY question. Which part the model asked for only adds
+ *  detail: a figure that is in the report is never missing from an answer because the model chose
+ *  a different part (measured 2026-12-04: "accessibility score kya hai" was answered "the report
+ *  has none" because only the speed part carried it). */
+function factSheet(row: AuditRow, issues: Issue[]) {
+  const run = row.run ?? {};
+  const pages: any[] = Array.isArray(run.pages) ? run.pages : [];
+  const lab: LabPage[] = Array.isArray(run.lab) ? run.lab : [];
+  const ok = lab.filter((p) => p.ok);
+  const lh = ok.filter((p) => p.lighthouse);
+  const score = (k: "accessibility" | "bestPractices" | "seo" | "agentic") => average(lh.map((p) => p.lighthouse!.scores[k])) ?? NOT;
+  const states: Record<string, number> = {};
+  for (const p of pages) states[pageState(p)] = (states[pageState(p)] ?? 0) + 1;
+  const seen = ok.filter((p) => p.rendered);
+  const links = run.links;
+  return {
+    lighthouse_scores_out_of_100: lh.length ? { accessibility: score("accessibility"), best_practices: score("bestPractices"), seo: score("seo"), ai_agent_readiness: score("agentic") } : NOT,
+    ai_search_health_out_of_100: run.aiHealth?.score ?? NOT,
+    page_states: states,
+    pages_that_do_not_open: pages.filter((p) => pageState(p) === "Broken").slice(0, 15).map((p) => `${p.url} (${p.status ?? "no answer"})`),
+    links_and_images_checked: links ? { checked: links.checked, broken: (links.broken ?? []).length, broken_ones: (links.broken ?? []).slice(0, 10).map((b: any) => `${b.url} (${b.status}, linked from ${b.from?.[0] ?? "?"})`) } : NOT,
+    every_problem_found: issues.slice(0, 45).map((i) => `${SEVERITY[i.severity]} | ${i.category ?? "Other"} | ${cut(i.what, 150)} | pages: ${i.count}`),
+    checks_not_listed_above_found_nothing: "An automated check with no line in every_problem_found passed on the pages checked.",
+    // Totals are added up here: left to add per-page figures itself, a model states one page's count as every page's.
+    images_without_alt_text_in_total: seen.length ? `${seen.reduce((n, p) => n + p.rendered!.imagesNoAlt, 0)} of ${seen.reduce((n, p) => n + p.rendered!.images, 0)} images, added up over ${seen.length} tested pages (pages have different numbers of images)` : NOT,
+    pages_tested_in_browser: ok.slice(0, 10).map((p) => ({
+      page: p.url,
+      LCP: rated("lcp", p.lcpMs),
+      TTFB: rated("ttfb", p.ttfbMs),
+      CLS: rated("cls", p.cls),
+      weight: p.weight ? formatBytes(p.weight.bytes) : NOT,
+      accessibility: p.lighthouse?.scores.accessibility ?? NOT,
+      images_without_alt_text: p.rendered ? `${p.rendered.imagesNoAlt} of ${p.rendered.images}` : NOT,
+      words_sent_by_server_vs_after_javascript: p.rendered ? `${pages.find((x) => sameUrl(x.url, p.url))?.words ?? "?"} vs ${p.rendered.words}` : NOT,
+      main_heading: p.rendered ? p.rendered.h1[0] ?? "none" : NOT,
+      console_error_text: p.console ? p.console.samples.slice(0, 2).map((s) => cut(s, 160)) : NOT,
+    })),
+    javascript_check: seen.length ? "Compare the two word counts per tested page; close numbers mean the content does not depend on JavaScript." : NOT,
+  };
+}
+
 const wantsHome = (q: string) => /^(\/|home|home\s*page|homepage|main\s*page)$/i.test(q);
 
 /** The stored page the words point at: an address, a path, or "home". */
@@ -117,7 +158,7 @@ function onePage(row: AuditRow, query: string) {
   const run = row.run ?? {};
   const pages: any[] = Array.isArray(run.pages) ? run.pages : [];
   const url = findPage(pages, query);
-  if (!url) return { asked_for: query, result: "No checked page matches this. Ask for the page's address.", some_checked_pages: pages.slice(0, 12).map((p) => p.url) };
+  if (!url) return { asked_for: query, result: "No checked page matches this. Do not write text or report findings for it: list the checked pages and ask which one is meant.", some_checked_pages: pages.slice(0, 12).map((p) => p.url) };
   const p = pages.find((x) => x.url === url);
   const lab: LabPage | undefined = (run.lab ?? []).find((x: LabPage) => sameUrl(x.url, url));
   const s = (run.suggestions as Suggestions | null)?.pages?.find((x) => sameUrl(x.url, url));
@@ -164,8 +205,12 @@ export function shapeAudit(input: { row: AuditRow; job: AuditJobRow; history: Au
     site_health_out_of_100: row.score,
     previous_site_health: comparable && row.previous_score != null ? row.previous_score : "no comparable earlier score",
     pages_checked: row.pages_checked,
-    pages_affected_by: { errors: totals.errors, warnings: totals.warnings, notices: totals.notices },
+    problem_counts: Object.fromEntries((["block", "warn", "info"] as const).map((s) => [
+      `${SEVERITY[s]}s`,
+      `${totals[s === "block" ? "errors" : s === "warn" ? "warnings" : "notices"]} (the figure on the Audit page: pages affected, added up), from ${issues.filter((i) => i.severity === s).length} different kinds of problem`,
+    ])),
     speed_in_short: speedShort(run),
+    report_in_brief: factSheet(row, issues),
     audit_run_problem: runProblem(job, row.created_at, now) ?? "none",
     not_covered_by_this_report: gaps.slice(0, 6),
   };
@@ -187,7 +232,7 @@ export function shapeAudit(input: { row: AuditRow; job: AuditJobRow; history: Au
     detail = {
       ...(words && !matching.length ? { search_note: `No problem mentions "${query}". These are all the problems instead.` } : {}),
       problem_kinds_total: shown.length,
-      problems_most_serious_first: shown.slice(0, limit).map((i) => problem(i)),
+      problems_most_serious_first: shown.slice(0, limit).map((i) => problem(i, words && matching.length && matching.length <= 5 ? 25 : 3)),
       ...(shown.length > limit ? { more_not_listed_here: shown.length - limit } : {}),
       share_of_checklist_passed_by_area_NOT_a_google_score: Array.isArray(run.thematic) ? Object.fromEntries(run.thematic.map((t: any) => [`${t.category} checklist`, `${t.health}% passed`])) : NOT,
     };
