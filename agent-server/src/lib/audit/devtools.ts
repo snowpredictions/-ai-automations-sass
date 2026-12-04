@@ -36,7 +36,32 @@ export type LighthouseSummary = {
   failed: LighthouseFailure[];
 };
 
+/** What the page looks like once its scripts have run, and what it downloads — read by our own
+ *  fixed script inside the page. */
+export type RenderedFacts = {
+  title: string;
+  h1: string[];
+  h2: number;
+  words: number;
+  links: number;
+  images: number;
+  imagesNoAlt: number;
+};
+export type PageWeight = {
+  requests: number;
+  /** Bytes over the wire, only for files whose server reports a size (`sized` of `requests`). */
+  bytes: number;
+  sized: number;
+  byType: { type: string; requests: number; bytes: number }[];
+  largest: { url: string; type: string; bytes: number }[];
+};
+export type DesktopLab = { lcpMs: number | null; cls: number | null };
+
 export type PageLab = LabMetrics & {
+  rendered?: RenderedFacts | null;
+  weight?: PageWeight | null;
+  /** The same load on a desktop with no throttling. Home page only. */
+  desktop?: DesktopLab | null;
   url: string;
   ok: boolean;
   /** Why the page was not measured, or which part of it was not. */
@@ -112,6 +137,65 @@ export function parseNetwork(text: string): RequestSummary {
   return { total, failed: failed.slice(0, 20) };
 }
 
+/** Runs inside the audited page. Must stay self-contained: it is sent as source text. */
+export const INSPECT_SCRIPT = `() => {
+  const norm = (s) => (s || "").replace(/\\s+/g, " ").trim();
+  const body = document.body ? document.body.cloneNode(true) : null;
+  if (body) body.querySelectorAll("script, style, nav, header, footer, noscript").forEach((e) => e.remove());
+  const text = norm(body ? body.textContent : "");
+  const kind = (e) => {
+    const path = e.name.split("?")[0].toLowerCase();
+    if (e.initiatorType === "navigation") return "Page";
+    if (/\\.(png|jpe?g|gif|webp|avif|svg|ico)$/.test(path) || e.initiatorType === "img") return "Images";
+    if (/\\.(woff2?|ttf|otf|eot)$/.test(path)) return "Fonts";
+    if (/\\.css$/.test(path)) return "Styles";
+    if (/\\.m?js$/.test(path) || e.initiatorType === "script") return "Scripts";
+    return "Other";
+  };
+  const entries = performance.getEntriesByType("navigation").concat(performance.getEntriesByType("resource"));
+  const files = entries.map((e) => ({ url: e.name.slice(0, 300), type: kind(e), bytes: e.transferSize || e.encodedBodySize || 0 }));
+  const types = {};
+  for (const f of files) {
+    const t = (types[f.type] = types[f.type] || { type: f.type, requests: 0, bytes: 0 });
+    t.requests++;
+    t.bytes += f.bytes;
+  }
+  const images = Array.from(document.images);
+  return {
+    rendered: {
+      title: norm(document.title).slice(0, 300),
+      h1: Array.from(document.querySelectorAll("h1")).slice(0, 5).map((e) => norm(e.textContent).slice(0, 200)),
+      h2: document.querySelectorAll("h2").length,
+      words: text ? text.split(" ").length : 0,
+      links: document.querySelectorAll("a[href]").length,
+      images: images.length,
+      imagesNoAlt: images.filter((i) => !i.hasAttribute("alt")).length,
+    },
+    weight: {
+      requests: files.length,
+      bytes: files.reduce((n, f) => n + f.bytes, 0),
+      sized: files.filter((f) => f.bytes > 0).length,
+      byType: Object.values(types).sort((a, b) => b.bytes - a.bytes),
+      largest: files.filter((f) => f.bytes > 0).sort((a, b) => b.bytes - a.bytes).slice(0, 5),
+    },
+  };
+}`;
+
+/** evaluate_script answers with the value in a ```json fence. The page owns its own globals, so
+ *  nothing here trusts a shape it did not check. */
+export function parseInspect(text: string): { rendered: RenderedFacts; weight: PageWeight } | null {
+  const m = /```json\s*\n([\s\S]*?)\n```/.exec(text);
+  if (!m) return null;
+  try {
+    const v = JSON.parse(m[1]);
+    const r = v?.rendered, w = v?.weight;
+    if (!r || !w || typeof r.words !== "number" || !Array.isArray(r.h1) || !Array.isArray(w.byType) || !Array.isArray(w.largest)) return null;
+    return { rendered: r, weight: w };
+  } catch {
+    return null;
+  }
+}
+
 export function parseLighthouse(report: any): LighthouseSummary {
   const cat = report?.categories ?? {};
   const score = (k: string) => (typeof cat[k]?.score === "number" ? Math.round(cat[k].score * 100) : null);
@@ -166,7 +250,7 @@ export function containerMemoryMb(): { used: number; limit: number } | null {
 
 /* ---------------------------------------------------------------- the runner ------------ */
 
-const PAGE_TIMEOUT_MS = 130_000;
+const PAGE_TIMEOUT_MS = 150_000;
 const RUN_BUDGET_MS = 10 * 60_000;
 const TOOL_TIMEOUT_MS = 70_000;
 const NAVIGATE_TIMEOUT_MS = 60_000;
@@ -186,7 +270,8 @@ export function serverArgs(proxyUrl: string): string[] {
     "--isolated",
     "--no-usage-statistics",
     "--no-performance-crux",
-    "--javascriptEvaluation=false",
+    // evaluate_script is ours alone (INSPECT_SCRIPT) — there is no model here to send another.
+    "--javascriptEvaluation=true",
     "--fileNavigations=false",
     `--proxyServer=${proxyUrl}`,
     // Chrome skips the proxy for loopback unless told otherwise — which is the one case that matters.
@@ -204,7 +289,7 @@ const emptyPage = (url: string, error: string): PageLab => ({
 
 class BrowserUnavailable extends Error {}
 
-async function inspectPage(url: string, proxyUrl: string, workDir: string): Promise<PageLab> {
+async function inspectPage(url: string, proxyUrl: string, workDir: string, desktop: boolean): Promise<PageLab> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: serverArgs(proxyUrl),
@@ -274,6 +359,12 @@ async function inspectPage(url: string, proxyUrl: string, workDir: string): Prom
     await part("requests", async () => {
       out.requests = parseNetwork(await call("list_network_requests", { pageId, pageSize: 300 }));
     });
+    await part("contents", async () => {
+      const seen = parseInspect(await call("evaluate_script", { pageId, function: INSPECT_SCRIPT, waitForStableDom: false }));
+      if (!seen) throw new Error("the page returned nothing readable");
+      out.rendered = seen.rendered;
+      out.weight = seen.weight;
+    });
     await part("screenshot", async () => {
       const file = path.join(workDir, "shot.jpeg");
       await call("take_screenshot", { pageId, format: "jpeg", quality: 70, filePath: file });
@@ -284,6 +375,24 @@ async function inspectPage(url: string, proxyUrl: string, workDir: string): Prom
       await call("lighthouse_audit", { pageId, device: "mobile", mode: "navigation", outputDirPath: workDir });
       out.lighthouse = parseLighthouse(JSON.parse(await readFile(path.join(workDir, "report.json"), "utf8")));
     });
+    if (desktop) {
+      await part("desktop", async () => {
+        const opened = await call("new_page", { url: "about:blank" });
+        const id = Number(/^(\d+): .*\[selected\]/m.exec(opened)?.[1] ?? pageId);
+        await call("emulate", { pageId: id, viewport: "1366x768x1" });
+        await call("performance_start_trace", { pageId: id, reload: false, autoStop: false });
+        let raw = "";
+        try {
+          await call("navigate_page", { pageId: id, type: "url", url, timeout: NAVIGATE_TIMEOUT_MS });
+          await new Promise((r) => setTimeout(r, SETTLE_MS));
+        } finally {
+          raw = await call("performance_stop_trace", { pageId: id });
+        }
+        const m = parseTrace(raw);
+        if (m.lcpMs == null && m.cls == null) throw new Error("the trace returned no measurements");
+        out.desktop = { lcpMs: m.lcpMs, cls: m.cls };
+      });
+    }
   };
 
   try {
@@ -328,7 +437,7 @@ export async function runBrowserAudit(
       } else {
         const workDir = await mkdtemp(path.join(os.tmpdir(), "audit-"));
         try {
-          pages.push(await inspectPage(url, proxy.url, workDir));
+          pages.push(await inspectPage(url, proxy.url, workDir, i === 0));
         } catch (e: any) {
           if (e instanceof BrowserUnavailable) {
             return { ran: false, skippedReason: `The browser tests could not run — Chrome did not start on this server (${e.message.slice(0, 200)}).`, pages: [] };

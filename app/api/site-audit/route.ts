@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { getCurrentTenantId } from "@/lib/supabase/tenant";
+import { totalsOf } from "@/lib/audit-view";
 
 /** Mr. Audit's reports, read by the Site audit page (MASTER_PLAN §7.4).
  *
@@ -33,7 +34,7 @@ export async function GET(req: Request) {
   if (runId) {
     const { data: row, error: runError } = await supabase
       .from("site_audits")
-      .select("id, score, blocks, warns, pages_checked, issues, created_at, run->trigger")
+      .select("id, score, blocks, warns, pages_checked, issues, created_at, run->trigger, run->scoreVersion")
       .eq("tenant_id", tenantId)
       .eq("id", runId)
       .maybeSingle();
@@ -52,6 +53,7 @@ export async function GET(req: Request) {
         pagesChecked: Number(row.pages_checked) || 0,
         trigger: (row as any).trigger === "schedule" ? "schedule" : (row as any).trigger === "manual" ? "manual" : null,
         createdAt: String(row.created_at),
+        version: Number((row as any).scoreVersion) || 1,
         issues: (Array.isArray(row.issues) ? row.issues : []).map((i: any) => ({
           id: String(i.id),
           severity: i.severity === "block" || i.severity === "warn" ? i.severity : "info",
@@ -77,7 +79,7 @@ export async function GET(req: Request) {
     // can be large — a 20-row history has no reason to carry 20 of those).
     supabase
       .from("site_audits")
-      .select("id, score, blocks, warns, pages_checked, created_at, run->trigger")
+      .select("id, score, blocks, warns, pages_checked, created_at, run->trigger, run->scoreVersion, run->totals, run->aiHealth")
       .eq("tenant_id", tenantId)
       .order("created_at", { ascending: false })
       .limit(20),
@@ -150,6 +152,12 @@ export async function GET(req: Request) {
           trigger: (latest.run as any)?.trigger === "schedule" ? "schedule" : (latest.run as any)?.trigger === "manual" ? "manual" : null,
           seconds: Number((latest.run as any)?.seconds) || null,
           createdAt: latest.created_at,
+          scoreVersion: Number((latest.run as any)?.scoreVersion) || 1,
+          // Older rows carry no totals; the same sum can be taken from their issues.
+          totals: (latest.run as any)?.totals ?? totalsOf(Array.isArray(latest.issues) ? (latest.issues as any[]) : []),
+          aiHealth: (latest.run as any)?.aiHealth ?? null,
+          psi: (latest.run as any)?.psi ?? null,
+          suggestions: (latest.run as any)?.suggestions ?? null,
         }
       : null,
     // Oldest first, so a chart can render it without reversing and a reader can read it.
@@ -162,6 +170,9 @@ export async function GET(req: Request) {
         pagesChecked: Number(r.pages_checked) || 0,
         trigger: r.trigger === "schedule" ? "schedule" : r.trigger === "manual" ? "manual" : null,
         createdAt: String(r.created_at),
+        version: Number(r.scoreVersion) || 1,
+        totals: r.totals ?? null,
+        aiScore: typeof r.aiHealth?.score === "number" ? r.aiHealth.score : null,
       }))
       .reverse(),
   });

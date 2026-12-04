@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { diffRuns, formatMetric, jobFraction, PHASES, rate, splitIgnored, type Issue } from "./audit-view";
+import { aiFixesFor, diffRuns, formatMetric, jobFraction, PHASES, rate, splitIgnored, statistics, totalsOf, type Issue } from "./audit-view";
 
 const issue = (id: string, severity: Issue["severity"], count = 1): Issue => ({ id, severity, count, what: id, fix: "", pages: [] });
 
@@ -24,4 +24,16 @@ test("a missing measurement is never rated or printed as a number", () => {
 test("the progress bar only ever moves forward through the agent's phases", () => {
   const points = PHASES.flatMap((p) => [0, 5, 10].map((done) => jobFraction({ phase: p.id, done, total: 10, label: null, at: null })));
   assert.deepEqual(points, [...points].sort((a, b) => a - b));
+});
+
+test("statistics leave out what was not measured, and AI fixes answer only their own finding", () => {
+  const page = (url: string, extra: object) => ({ url, status: 200, redirectedTo: null, ms: 100, error: null, ...extra });
+  const charts = statistics([page("/a", { titleChars: 0 }), page("/b", { titleChars: 40 })]);
+  assert.deepEqual(charts.find((c) => c.title === "Title length")!.rows.map((r) => r.n), [1, 0, 1, 0]);
+  assert.deepEqual(charts.find((c) => c.title === "Words per page")!.rows, []);
+  const s = { status: "ok" as const, message: null, articles: [], searches: [], pages: [{ url: "https://x.test/", now: { title: "old", description: "", h1: "h" }, next: { title: "new", description: "d", h1: null }, why: "", add: [] }] };
+  const found = { ...issue("missing-meta", "warn"), pages: ["https://x.test"] };
+  assert.deepEqual(aiFixesFor(found, s).map((f) => f.next), ["d"]);
+  assert.deepEqual(aiFixesFor({ ...found, id: "mixed-content" }, s), []);
+  assert.deepEqual(totalsOf([issue("a", "block", 4), issue("b", "warn", 2), issue("c", "block", 1)]), { errors: 5, warnings: 2, notices: 0 });
 });

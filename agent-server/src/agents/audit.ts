@@ -1,11 +1,16 @@
 import type { Job } from "pg-boss";
 import { Agent, type AgentContext, type AgentJobData } from "./base.js";
-import { auditFacts, extractFacts, summarizeAudit, topIssues, type AuditIssue, type AuditPage, type AuditResult } from "../lib/audit/checks.js";
+import { auditFacts, extractFacts, summarizeAudit, topIssues, SCORE_VERSION, type AuditIssue, type AuditPage, type AuditResult } from "../lib/audit/checks.js";
 import { auditTarget, chooseUrls, fetchAllPages, fetchSiteContext, DEFAULT_PAGE_LIMIT } from "../lib/audit/fetchSite.js";
 import { checkLinks, type LinkRun } from "../lib/audit/links.js";
 import { runBrowserAudit, issuesFromLab, type BrowserRun, type PageLab } from "../lib/audit/devtools.js";
 import { fetchFieldData, issuesFromField, type FieldData } from "../lib/audit/crux.js";
 import { aiSearchAccess } from "../lib/audit/robots.js";
+import { aiSearchHealth, type AiHealth } from "../lib/audit/aiHealth.js";
+import { fetchPageSpeed, type Psi } from "../lib/audit/psi.js";
+import { pickPages, suggestImprovements, type Suggestions } from "../lib/audit/suggest.js";
+import { loadInsights } from "../lib/insights.js";
+import { loadActiveProfile, profileBlock } from "../lib/siteProfile.js";
 import { supabase } from "../supabase.js";
 
 /** How many pages get a real browser. The rules above cover every page; a browser visit costs
@@ -79,7 +84,8 @@ export class AuditAgent extends Agent {
 
     const trigger: "manual" | "schedule" = d.source === "schedule" ? "schedule" : "manual";
     const previous = await previousScore(tenantId);
-    const meta = { startedAt, t0, limit, trigger, websiteUrl: target.origin, pages, links, aiSearch: aiSearchAccess(site.robotsTxt) };
+    const aiSearch = aiSearchAccess(site.robotsTxt);
+    const meta: Meta = { startedAt, t0, limit, trigger, websiteUrl: target.origin, pages, links, aiSearch, aiHealth: aiSearchHealth(facts, aiSearch), psi: null, suggestions: null };
 
     const evaluate = (extra: AuditIssue[], skipped: string[]) => {
       const result = auditFacts(facts, site, { issues: [...links.issues, ...extra], skippedReason: null });
@@ -104,6 +110,11 @@ export class AuditAgent extends Agent {
       ctx.log(`Report filed (score ${stage1.score}/100, ${stage1.pagesChecked} pages) — now testing in a real browser.`);
     }
 
+    // Both wait on somebody else's server, so they run beside the browser rather than after it.
+    // Neither can fail the audit: each answers with a sentence when it has nothing.
+    const suggesting = writeSuggestions(tenantId, pickPages(facts, stage1.issues, target.origin));
+    const scoring = fetchPageSpeed(target.origin + "/");
+
     /* ── STAGE 2: real browser on a sample, real visitors from CrUX ─────────────────────── */
     const readable = facts.filter((f) => f.readable).map((f) => f.page.url);
     const sample = [...new Set([target.origin + "/", ...readable])].slice(0, BROWSER_PAGE_LIMIT);
@@ -125,9 +136,11 @@ export class AuditAgent extends Agent {
     clearTimeout(guard);
     if (browser.skippedReason) ctx.log(browser.skippedReason, "warn");
 
-    ctx.onProgress({ phase: "finish", label: "Adding real-visitor data and finishing…", at: new Date().toISOString() });
+    ctx.onProgress({ phase: "finish", label: "Adding Google data and AI suggestions…", at: new Date().toISOString() });
     ctx.progress(0.97, "Finishing the report");
-    const field = await fetchFieldData(target.origin);
+    const [field, psi, suggestions] = await Promise.all([fetchFieldData(target.origin), scoring, suggesting]);
+    meta.psi = psi;
+    meta.suggestions = suggestions;
 
     const unmeasured = browser.pages.filter((p) => !p.ok).length;
     const result = evaluate(
@@ -167,6 +180,31 @@ export class AuditAgent extends Agent {
   }
 }
 
+/** The AI suggestions, with whatever this business has told us and Google has measured. */
+async function writeSuggestions(tenantId: string, pages: ReturnType<typeof pickPages>): Promise<Suggestions> {
+  const [profile, insights] = await Promise.all([
+    loadActiveProfile(tenantId).catch(() => null),
+    loadInsights(tenantId).catch(() => null),
+  ]);
+  const searches = new Map<string, number>();
+  for (const q of [...(insights?.strikingDistance ?? []), ...(insights?.winning ?? [])]) searches.set(q.query, q.impressions);
+  return suggestImprovements(pages, {
+    business: profileBlock(profile?.profile ?? null).slice(0, 3000),
+    searches: [...searches].slice(0, 20).map(([query, impressions]) => ({ query, impressions })),
+  });
+}
+
+type Meta = {
+  startedAt: string; t0: number; limit: number; trigger: "manual" | "schedule"; websiteUrl: string; pages: AuditPage[]; links: LinkRun;
+  aiSearch: ReturnType<typeof aiSearchAccess>; aiHealth: AiHealth | null; psi: Psi | null; suggestions: Suggestions | null;
+};
+
+/** Pages affected, added up per severity — what the Errors / Warnings / Notices figures show. */
+export function issueTotals(issues: AuditIssue[]) {
+  const sum = (s: AuditIssue["severity"]) => issues.filter((i) => i.severity === s).reduce((n, i) => n + i.count, 0);
+  return { errors: sum("block"), warnings: sum("warn"), notices: sum("info") };
+}
+
 /** Screenshots live apart from the report row, so reading a report never drags images with it.
  *  Missing migration 045 costs the pictures, nothing else. */
 async function saveScreenshots(tenantId: string, auditId: string, pages: PageLab[]) {
@@ -191,7 +229,7 @@ function auditRow(
   previous: number | null,
   browser: BrowserRun | null,
   field: FieldData | null,
-  meta: { startedAt: string; t0: number; limit: number; trigger: "manual" | "schedule"; websiteUrl: string; pages: AuditPage[]; links: LinkRun; aiSearch: ReturnType<typeof aiSearchAccess> },
+  meta: Meta,
 ) {
   // A light per-page summary — status, redirect, response time, and (2026-09-05) which of the
   // report's OWN two exact sets a page falls in (`result.pagesWithIssues`/`blockedPages` —
@@ -242,6 +280,12 @@ function auditRow(
       websiteUrl: meta.websiteUrl,
       pages: pageSummary,
       engine: 2,
+      scoreVersion: SCORE_VERSION,
+      totals: issueTotals(result.issues),
+      aiHealth: meta.aiHealth,
+      // null until the finishing step, like `lab` while the browser is still running.
+      psi: meta.psi,
+      suggestions: meta.suggestions,
       // Browser results per sampled page, minus the screenshots (those have their own table).
       lab: (browser?.pages ?? []).map(({ screenshot, ...p }) => ({ ...p, hasShot: !!screenshot })),
       // True between stage 1 and stage 2. A row still saying so long after `started_at` is a run
@@ -272,6 +316,8 @@ async function previousScore(tenantId: string): Promise<number | null> {
     .from("site_audits")
     .select("score")
     .eq("tenant_id", tenantId)
+    // A score from an older arithmetic is not comparable: no previous score rather than a false drop.
+    .eq("run->>scoreVersion", String(SCORE_VERSION))
     .order("created_at", { ascending: false })
     .limit(1)
     .maybeSingle();

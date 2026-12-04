@@ -3,17 +3,21 @@ import { useCallback, useEffect, useState } from "react";
 import { useStore } from "@/lib/store";
 import { splitIgnored, type AuditJob, type Issue, type Payload } from "@/lib/audit-view";
 import { CSS, Progress } from "./audit/ui";
-import { History, IssueDrawer, Issues, Overview, PageDrawer, Pages, Speed, type Open, type TabId } from "./audit/views";
+import { PageDrawer, Pages, Speed, Statistics } from "./audit/views";
+import { Issues, type Ignoring, type Open, type TabId } from "./audit/issues";
+import Overview from "./audit/overview";
+import { AiTab } from "./audit/ai";
+import { Compare, ProgressTab } from "./audit/history";
 import Search from "./audit/search";
 
 /** /dashboard/audit. This file only loads data, follows a running audit and decides which view
  *  is showing; what each view looks like is in ./audit/. The two rules the page has always
  *  kept: never show a number nobody measured, never change the customer's site. */
 
-const CACHE = "sa-audit-v2";
+const CACHE = "sa-audit-v3";
 const POLL_MS = 3000;
 const GIVE_UP_MS = 25 * 60_000;
-const TABS: [TabId, string][] = [["overview", "Overview"], ["issues", "Findings"], ["speed", "Speed"], ["pages", "Pages"], ["search", "Search & traffic"], ["history", "History"]];
+const TABS: [TabId, string][] = [["overview", "Overview"], ["issues", "Issues"], ["pages", "Crawled Pages"], ["speed", "Speed"], ["stats", "Statistics"], ["ai", "AI Suggestions"], ["search", "Search & traffic"], ["compare", "Compare Crawls"], ["progress", "Progress"]];
 
 export default function AuditSection() {
   const { toast } = useStore();
@@ -23,7 +27,7 @@ export default function AuditSection() {
   const [running, setRunning] = useState<{ sinceJob: string | null; startedAt: number } | null>(null);
   const [starting, setStarting] = useState(false);
   const [tab, setTab] = useState<TabId>("overview");
-  const [issue, setIssue] = useState<Issue | null>(null);
+  const [area, setArea] = useState("all");
   const [page, setPage] = useState<string | null>(null);
   const [printing, setPrinting] = useState(false);
 
@@ -98,7 +102,6 @@ export default function AuditSection() {
     const res = await fetch("/api/site-audit/ignore", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ checkId: i.id, ignored }) }).then((r) => r.json()).catch(() => null);
     if (!res?.ok) return toast(res?.error || "Could not save that.", "error");
     setData((d) => d && { ...d, ignored: ignored ? [...d.ignored, i.id] : d.ignored.filter((x) => x !== i.id) });
-    setIssue(null);
   };
 
   const print = () => {
@@ -107,12 +110,13 @@ export default function AuditSection() {
     setTimeout(() => window.print(), 250);
   };
 
-  const closeIssue = useCallback(() => setIssue(null), []);
   const closePage = useCallback(() => setPage(null), []);
-  const open: Open = { issue: (i) => { setPage(null); setIssue(i); }, page: (u) => { setIssue(null); setPage(u); }, tab: setTab };
+  const open: Open = { page: setPage, tab: (t) => { setArea("all"); setTab(t); } };
+  const ignoring: Ignoring = { ignored: data?.ignored ?? [], canIgnore: !!data?.canIgnore, toggle: toggleIgnore };
+  const openArea = (a: string) => { setArea(a); setTab("issues"); };
 
   const r = data?.latest ?? null;
-  const show = (t: TabId) => (printing ? t !== "history" && t !== "search" : tab === t);
+  const show = (t: TabId) => (printing ? t !== "search" && t !== "compare" && t !== "progress" : tab === t);
   const jobProblem = !running && job && (job.status === "error" || job.status === "skipped" || job.stalled) && (!r || Date.parse(job.createdAt) > Date.parse(r.createdAt)) ? job : null;
   // A report still waiting for its browser phase with nothing running is a phase that died.
   const abandoned = r?.labPending && !running;
@@ -156,19 +160,21 @@ export default function AuditSection() {
         <>
           <div className="sa-tabs sa-noprint" role="tablist">
             {TABS.map(([id, label]) => (
-              <button key={id} role="tab" aria-selected={tab === id} className={`sa-tab ${tab === id ? "on" : ""}`} onClick={() => setTab(id)}>
+              <button key={id} role="tab" aria-selected={tab === id} className={`sa-tab ${tab === id ? "on" : ""}`} onClick={() => open.tab(id)}>
                 {label}{id === "issues" ? ` (${splitIgnored(r.issues, data.ignored).open.length})` : ""}
               </button>
             ))}
           </div>
-          {show("overview") && <Overview r={r} ignored={data.ignored} open={open} />}
-          {show("issues") && <Issues r={r} ignored={data.ignored} open={open} printing={printing} />}
-          {show("speed") && <Speed r={r} open={open} />}
+          {show("overview") && <Overview r={r} history={data.history} open={open} ignoring={ignoring} openArea={openArea} printing={printing} />}
+          {show("issues") && <Issues r={r} open={open} ignoring={ignoring} printing={printing} area={area} setArea={setArea} />}
           {show("pages") && <Pages r={r} open={open} printing={printing} />}
+          {show("speed") && <Speed r={r} open={open} />}
+          {show("stats") && <Statistics r={r} />}
+          {show("ai") && <AiTab r={r} ignored={data.ignored} open={open} />}
           {show("search") && <Search />}
-          {show("history") && <History r={r} history={data.history} />}
-          {issue && <IssueDrawer issue={issue} links={r.links} ignored={data.ignored.includes(issue.id)} canIgnore={data.canIgnore} onIgnore={() => toggleIgnore(issue)} onClose={closeIssue} openPage={open.page} />}
-          {page && <PageDrawer r={r} url={page} ignored={data.ignored} onClose={closePage} openIssue={open.issue} />}
+          {show("compare") && <Compare r={r} history={data.history} />}
+          {show("progress") && <ProgressTab r={r} history={data.history} />}
+          {page && <PageDrawer r={r} url={page} ignored={data.ignored} onClose={closePage} />}
         </>
       )}
     </div>

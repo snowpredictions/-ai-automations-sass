@@ -159,9 +159,14 @@ export type AuditResult = {
 const PAGE_SAMPLE = 100;
 
 /** Site Health arithmetic (see the block comment where the score is computed). A warning costs
- *  a page 5 of its 100; a block costs it all of them; a notice costs nothing. A site-wide
- *  finding (robots.txt, sitemap) is taken off the site's own average once. */
+ *  a page 5 of its 100, an error 25, and a page that is LOST (cannot be opened or indexed) all
+ *  100; a notice costs nothing. A site-wide finding (robots.txt, sitemap) is taken off the
+ *  site's own average once. */
 const HEALTH_WARN = 5;
+const HEALTH_BLOCK = 25;
+const LOST_PAGE = new Set(["unreachable", "unreachable-dns", "server-error", "not-found", "noindex"]);
+/** Bumped when the arithmetic changes, so a report never claims a rise or fall between two rules. */
+export const SCORE_VERSION = 2;
 const HEALTH_FILE_BLOCK = 25;
 
 /** Semrush's own thematic-report taxonomy, one entry per check this catalogue makes — MASTER_PLAN
@@ -355,6 +360,9 @@ export type PageFacts = {
   title: string;
   description: string;
   h1Count: number;
+  /** First H1 as written, and the opening of the visible text — what the AI suggestions read. */
+  h1Text: string;
+  excerpt: string;
   /** First H1's text, whitespace-normalised and lower-cased (for the H1-equals-title check). */
   firstH1: string;
   /** Every <link rel=canonical href> on the page, in order. */
@@ -396,6 +404,8 @@ const EMPTY_FACTS: Omit<PageFacts, "page" | "readable"> = {
   title: "",
   description: "",
   h1Count: 0,
+  h1Text: "",
+  excerpt: "",
   firstH1: "",
   canonicals: [],
   imageWithoutAlt: false,
@@ -474,6 +484,8 @@ export function extractPageFacts(page: AuditPage): PageFacts {
     title: ($("title").first().text() ?? "").trim(),
     description: ($('meta[name="description"]').attr("content") ?? "").trim(),
     h1Count: $("h1").length,
+    h1Text: normText($("h1").first().text()).slice(0, 200),
+    excerpt: text.slice(0, 700),
     firstH1: normText($("h1").first().text()).toLowerCase(),
     canonicals: $('link[rel="canonical"]')
       .toArray()
@@ -1565,9 +1577,10 @@ export function auditFacts(
    * as a site that is entirely down. Owner, 2026-09-05, looking at exactly that report:
    * "site health 0 kyun hai, halanki ye sab sahi lag raha hai".
    *
-   * So: every crawled page starts at 100 and loses HEALTH_WARN for each warning it has and
-   * everything for a block (a page Google cannot reach, read or index is not a page with a
-   * blemish — it is a lost page). Notices cost nothing; they are notes, and the report says
+   * So: every crawled page starts at 100 and loses HEALTH_WARN for each warning and
+   * HEALTH_BLOCK for each error. A page Google cannot reach or index (LOST_PAGE) is not a page
+   * with a blemish — it loses everything. Until 2026-12-04 ANY error did that, and a site whose
+   * pages all opened but loaded one script over http scored 0. Notices cost nothing; they are notes, and the report says
    * so. Site Health is the mean, minus the site-wide findings (robots.txt, sitemap) which
    * belong to no single page. Every page's own number is exact — the same per-page issue map
    * the Crawled Pages breakdown uses — so the score can be explained page by page. */
@@ -1576,7 +1589,10 @@ export function auditFacts(
     let penalty = 0;
     for (const id of issueIds) {
       const sev = severityOf.get(id);
-      if (sev === "block") return 0;
+      if (sev === "block") {
+        if (LOST_PAGE.has(id)) return 0;
+        penalty += HEALTH_BLOCK;
+      }
       if (sev === "warn") penalty += HEALTH_WARN;
     }
     return clamp(100 - penalty, 0, 100);
